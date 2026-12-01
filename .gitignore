@@ -1,0 +1,17 @@
+# environments / dependencies (recreate with `uv sync` and `npm install`)
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# generated renders (recreate with render/viewer/render.js)
+render/out/
+
+# secrets
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

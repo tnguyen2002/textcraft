@@ -1,0 +1,59 @@
+{
+  "raw": 60000,
+  "after_exact_dedup": 55854,
+  "after_near_dedup": 53504,
+  "train": 53004,
+  "eval": 500,
+  "embedder": "st",
+  "threshold": 0.96,
+  "by_category": {
+    "ruin_landmark": 4691,
+    "castle_fort": 4574,
+    "civic_commercial": 4567,
+    "infrastructure": 4549,
+    "statue_creature": 4508,
+    "farm_nature": 4501,
+    "vehicle": 4410,
+    "religious": 4406,
+    "small_object": 4406,
+    "scifi_modern": 4399,
+    "house": 4383,
+    "tower": 4110
+  },
+  "by_size": {
+    "medium": 24991,
+    "small": 16055,
+    "large": 12458
+  },
+  "by_phrasing": {
+    "detailed": 17911,
+    "short": 17206,
+    "constrained": 11088,
+    "terse": 7299
+  },
+  "by_style": {
+    "fantasy": 2491,
+    "post-apocalyptic": 2486,
+    "spooky": 2465,
+    "nordic": 2410,
+    "modern": 2370,
+    "mediterranean": 2352,
+    "elven": 2348,
+    "tropical": 2342,
+    "victorian": 2340,
+    "aztec": 2336,
+    "cozy": 2334,
+    "sci-fi": 2329,
+    "gothic": 2313,
+    "dwarven": 2301,
+    "japanese": 2293,
+    "minimalist": 2286,
+    "chinese": 2276,
+    "steampunk": 2269,
+    "none": 2265,
+    "rustic": 2265,
+    "medieval": 2265,
+    "desert": 2226,
+    "art deco": 2142
+  }
+}

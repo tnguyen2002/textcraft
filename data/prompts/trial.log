@@ -1,0 +1,10 @@
+0 prompts already in data/prompts/trial.jsonl; generating 200 more
+  + 25  (25/200)
+  + 25  (50/200)
+  + 25  (75/200)
+  + 25  (100/200)
+  + 25  (125/200)
+  + 25  (150/200)
+  + 25  (175/200)
+  + 25  (200/200)
+done: 200 prompts in data/prompts/trial.jsonl

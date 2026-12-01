@@ -1,0 +1,16 @@
+[project]
+name = "textcraft"
+version = "0.1.0"
+description = "Text-to-Minecraft structure generation, post-trained with VLM-judged preferences"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic",
+    "numpy",
+    "scikit-learn",
+]
+
+[project.optional-dependencies]
+embed = ["sentence-transformers"]
+
+[tool.setuptools]
+packages = ["prompts"]

@@ -1,0 +1,253 @@
+# TextCraft — Text → Minecraft Structure, Post-Trained with VLM Preferences
+
+Goal: a model that takes a text prompt ("a mossy stone watchtower with a spiral staircase") and produces a Minecraft build, then improves build quality through preference post-training (policy samples 2 candidates → VLM judge picks the better one → DPO).
+
+> Note on "KPO": I'm assuming you meant **DPO** (Direct Preference Optimization), which fits pairwise "A beats B" data directly. **KTO** is the close cousin for unpaired good/bad labels. The pipeline below produces pairs, so DPO is the default. KTO is a drop-in swap if you later want to use single-sample thumbs-up/down data.
+
+---
+
+## 1. Key design decision: what the model outputs
+
+Don't have the LLM write world files (`.mca` region files / NBT) directly. They're binary, huge, and unforgiving. Use a layered approach instead:
+
+```
+prompt ──► LLM ──► build program (Python DSL) ──► sandboxed executor ──► voxel grid (blocks[x,y,z])
+                                                                           │
+                                         ┌─────────────────────────────────┼───────────────────┐
+                                         ▼                                 ▼                   ▼
+                                  renderer (images                .schem / .litematic   write into a .mca
+                                  for the VLM judge)              (WorldEdit/Litematica) world (amulet-core)
+```
+
+**Why code instead of raw block lists:** builds are highly repetitive (walls, floors, pillars, roofs). A 40×40×30 house is about 10k blocks as a list but about 40 lines as code. Code gives shorter outputs, structural regularity for free, and lets you start from a strong code-pretrained base model.
+
+### The DSL (small, safe, deterministic)
+```python
+# The model emits only calls to this API plus plain Python (loops, math, variables).
+fill(x1, y1, z1, x2, y2, z2, block, hollow=False)
+place(x, y, z, block, facing=None, half=None)   # stairs/slabs/doors need states
+line(x1, y1, z1, x2, y2, z2, block)
+cylinder(cx, cy, cz, r, h, block, hollow=False)
+sphere(cx, cy, cz, r, block, hollow=False)
+roof_gable(x1, z1, x2, z2, y, block, axis="x")
+clear(x1, y1, z1, x2, y2, z2)
+```
+- Fixed bounding box, e.g. **64×64×64** (configurable), y=0 is ground.
+- Restricted block palette to start (~150 common building blocks plus key block states). Expand later.
+- Executor: run in a subprocess with no imports, a time limit (2 s), and a block-count cap. Use RestrictedPython or AST whitelisting. Any exception means the sample is invalid.
+
+### Export to Minecraft
+- `.schem` (Sponge schematic) via `nbtlib` or `mcschematic`, pasted with WorldEdit. This is the simplest path.
+- Direct world editing via **amulet-core** (writes blocks into a Java/Bedrock save). Use this for a "drop it into my world" feature.
+- Visual validation: optionally run a headless Paper server to load and verify the schematic. This isn't needed in the training loop.
+
+---
+
+## 2. Rendering: Minecraft-looking screenshots for the judge
+
+The judge should see builds the way a player would: real textures, block models (stairs, slabs, fences), and lighting. Flat colored cubes throw away most of what makes a build look good, and VLMs have seen far more real Minecraft screenshots than abstract voxel renders. The renderer runs once per sample in the inner loop (~40k per round), so it must be headless and parallel.
+
+| Option | Fidelity | Throughput | Role |
+|---|---|---|---|
+| **prismarine-viewer (headless)**: three.js renderer using Minecraft's own block models and textures from your game install | Very close (simpler lighting) | Fast, scriptable, no game client | **Default for the training loop** |
+| **Real game client**: Fabric mod pastes the build, positions camera at preset angles, saves screenshots; run under a virtual display (Xvfb), many instances in parallel | Exact | ~1–3 builds/s per instance, more fragile | Demos; use in the loop only if it measurably helps the judge |
+| Chunky (path tracer) | Beautiful | Slow | Showcase images only |
+
+- **Camera setup (fixed for every build):** 4 isometric corner views plus 1 top-down, tiled into one image of about 1024 px. Neutral ground plane, daytime lighting, and auto-framing to the build's bounding box.
+- **Same renderer for judge validation and training.** Don't validate the judge on one kind of image and train with another.
+- **Choosing between prismarine-viewer and the real client:** render the judge-validation set (§6) both ways. Only pay for the real client in the loop if judge accuracy improves noticeably.
+- **Textures:** use the textures from your own game install for internal training only. Don't redistribute the texture files or a rendered dataset.
+
+---
+
+## 3. Pipeline overview
+
+| Phase | What | Output |
+|---|---|---|
+| 0 | Infra: DSL, executor, renderer, exporter, judge harness | working `prompt → images` loop |
+| 1 | Prompt generation | ~50k train prompts plus 500 frozen eval prompts |
+| 2 | Cold-start SFT (critical; see below) | SFT policy that produces valid, sensible builds |
+| 3 | Judge validation (no hand-labels) | judge prompt plus measured accuracy on ~1–2k auto-generated known-winner pairs |
+| 4 | Iterative DPO (3–5 rounds) | improved policy each round |
+| 5 | Evaluation and export | win rates, demos, `.schem` files |
+
+---
+
+## 4. Phase 1: LLM-generated prompts
+
+Generate with a strong LLM from a **combinatorial taxonomy** so prompts stay diverse instead of 50k variations of "medieval castle":
+
+- **Category:** house, tower, castle, bridge, ship, statue/creature, tree, vehicle, temple, farm, shop, ruin, lighthouse, windmill, furniture-scale object, …
+- **Style:** medieval, Japanese, modern, steampunk, desert, nordic, fantasy, sci-fi, rustic, gothic, …
+- **Size:** small (≤16³), medium (≤32³), large (≤64³)
+- **Detail and constraints:** materials ("dark oak and cobblestone"), features ("two floors, balcony, chimney"), counts ("three towers"), colors.
+- **Phrasing:** terse ("red barn") to verbose (3–4 sentences).
+
+Then:
+- Deduplicate by embedding similarity (cosine > 0.9 → drop).
+- Hold out **500 eval prompts**, stratified by category and size. Freeze them and never train on them.
+- Tag each prompt with its taxonomy metadata so you can slice results later ("DPO helped houses but hurt creatures").
+
+---
+
+## 5. Phase 2: cold-start SFT (don't skip this)
+
+DPO only *re-ranks* behavior the model already has. If both candidates crash or are random blobs, the judge's preference carries almost no signal. You need a policy that already produces valid, roughly on-prompt builds most of the time.
+
+**Base model:** an open code model in the 7B–14B range (e.g. a current Qwen-Coder-class model). Start at 7B to iterate fast, then scale up.
+
+**SFT data (about 10–30k examples):**
+1. For each training prompt, have a frontier LLM write a DSL program (give it the API docs plus 3–5 example programs, which can themselves be LLM-written and filtered).
+2. Execute → keep only programs that run, hit a block count within the size bounds, and pass sanity filters (§7).
+3. Render → score each with the VLM judge (absolute 1–10 rubric score) → keep the top ~50–60%.
+
+**Training:** standard SFT (TRL `SFTTrainer`), full fine-tune or LoRA r=64, 2–3 epochs, loss on completion tokens only.
+
+**Exit criteria:** ≥85% execution success on eval prompts, and builds visibly resemble the prompt.
+
+---
+
+## 6. Phase 3: VLM judge
+
+### Judge model
+- **Open (recommended for scale):** a large open VLM (Qwen-VL-class, 72B-ish) served with vLLM on 2–4 GPUs. It's cheap per judgment and fully reproducible.
+- **API (higher quality, costs money):** Claude, GPT, or Gemini vision models. A good option is an open judge for training plus an API judge for evaluation.
+
+### Judge prompt (pairwise)
+Inputs: the text prompt, Image A (multi-view tile), Image B (multi-view tile).
+Rubric, scored in order of importance:
+1. **Prompt adherence:** right object, features, materials, and counts.
+2. **Structural coherence:** looks like a real build. No floating junk, sensible proportions, enclosed where it should be.
+3. **Detail and craft:** depth in walls (not flat planes), varied materials, stairs/slabs used for shape.
+4. **Aesthetics.**
+
+Ask for brief reasoning, then a final `{"winner": "A"|"B"|"tie", "confidence": 1-5}`.
+
+### Bias controls (important)
+- **Position bias:** judge every pair twice with A and B swapped. Keep the pair only if both orders agree. Expect to drop 20–40%.
+- **Ties or low confidence:** drop them.
+- **Size and verbosity bias:** VLMs tend to prefer bigger, busier builds. Monitor mean block count of chosen vs. rejected samples. If chosen builds are consistently larger, add "don't reward size by itself" to the rubric and/or length-normalize (see SimPO / LD-DPO).
+
+### Validation without hand-labeling
+No human labels. Instead, build a **judge-validation set of ~1,000–2,000 pairs** (cheap, because it's generated automatically), stratified by category and size, where the correct winner is known from how the pair was made:
+
+1. **Degradation pairs (known winner = the original).** Take a good build (from the frontier-LLM SFT data that passed filters) and corrupt it:
+   - delete 10–40% of blocks in a region (holes, missing roof),
+   - add floating noise blocks,
+   - collapse detail (replace stairs/slabs with full blocks, flatten wall depth),
+   - swap to clashing or random materials,
+   - break symmetry, or squash/stretch proportions.
+   Use mild, medium and severe levels. Mild pairs tell you how fine-grained the judge's taste is.
+2. **Prompt-mismatch pairs (known winner = the matching build).** For prompt P, pair P's build against a decent build made for a different prompt ("windmill" vs. a lighthouse). This tests prompt adherence.
+3. **Size-controlled pairs.** Pair a good build against a degraded version that is *larger* (padded with filler walls or extra blocks). If the judge picks the bigger one, it has size bias.
+4. **Ensemble agreement on real policy pairs.** Run 2–3 different VLM judges (e.g. the open judge plus 1–2 API models) on ~1,000 real candidate pairs. Treat unanimous verdicts as pseudo-gold and measure each judge against them.
+
+**Targets:** ≥90% on medium/severe degradations and prompt-mismatch pairs, clearly above 50% on mild ones, and no size bias on size-controlled pairs. Iterate on the judge prompt, view layout, and renderer until you hit them. **This is the highest-leverage week of the project.** A bad judge means DPO optimizes the wrong thing.
+
+**Known limitation:** without humans, you can't catch biases that *all* the VLM judges share. Mitigate with the programmatic filters (§7), size monitoring, and an auto-generated gallery each round of the top- and bottom-ranked builds. That's for eyeballing for a minute, not labeling.
+
+---
+
+## 7. Hard programmatic filters (cheap, catch reward hacking)
+
+Apply before the judge. A sample failing these automatically loses its pair (or the pair is dropped if both fail):
+- Program executes within the time limit.
+- Block count within bounds for the prompt's size tag. Not empty, not a solid filled cube.
+- **Floating fraction:** less than X% of blocks disconnected from the main component or ground (flood fill).
+- Not filling more than ~70% of the bounding-box volume (blob detector).
+- Uses at least 2 distinct block types (unless the prompt asks for one).
+
+These also become eval metrics.
+
+---
+
+## 8. Phase 4: iterative (on-policy) DPO
+
+```
+for round in 1..R (R≈3–5):
+    prompts   = sample 10–20k fresh train prompts
+    for each prompt:
+        cand_A, cand_B = policy.sample(prompt, n=2, temperature≈0.9, top_p≈0.95)
+        execute + filter both
+        render both
+        winner = judge(A,B) and judge(B,A)   # keep only consistent, non-tie
+    pairs  = {(prompt, chosen, rejected)}
+    policy = DPO(policy, ref=policy_at_round_start, pairs)
+    evaluate on frozen eval set
+```
+
+**Why iterative/online:** pairs sampled from the *current* policy are far more informative than one big static offline dataset, and gains compound across rounds (cf. Iterative DPO / Self-Rewarding LM literature).
+
+**Upgrade once it works:** sample **n=4–8** per prompt instead of 2, and pair best vs. worst (via a pairwise tournament or the judge's absolute score). This gives much stronger signal per prompt at the same training cost.
+
+**DPO settings (starting point, TRL `DPOTrainer`):**
+- β = 0.1 (try 0.05–0.3). LR 5e-7 (full) or 5e-6 (LoRA). 1 epoch per round. Batch size 64–128.
+- Reference model = the policy at the start of the round.
+- Add a small SFT/NLL term on the chosen response (RPO-style, α≈0.2). This helps stop DPO from pushing down the likelihood of *both* responses, which often breaks code validity.
+- Monitor: reward margin, chosen/rejected log-probs, **execution success rate** (if it drops, β is too low or LR is too high), and mean block count (size hacking).
+
+**Later alternatives:** if DPO plateaus, switch to **GRPO** with judge-derived rewards (e.g. win rate against a fixed anchor build, or an absolute judge score) plus filter penalties. It's more compute-heavy but fully online.
+
+---
+
+## 9. Phase 5: evaluation
+
+On the frozen 500 eval prompts, every round:
+| Metric | How |
+|---|---|
+| Execution success % | executor |
+| Filter pass % | §7 checks |
+| **Win rate vs. SFT baseline** | pairwise judging with **a different VLM than the training judge** (e.g. an API model). This catches the policy overfitting to its own judge's quirks. |
+| Ensemble win rate | 2–3 different VLM judges; report agreement and majority-vote win rate |
+| Prompt adherence proxy | CLIP/SigLIP similarity between prompt and renders |
+| Diversity | variety across samples for the same prompt (watch for mode collapse) |
+
+Slice everything by taxonomy category and size.
+
+---
+
+## 10. Compute estimate (adjust once you share your hardware)
+
+Assuming 8× H100/A100-80GB:
+- **Policy (7B):** SFT takes about 1–3 h. Each DPO round about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
+- **Sampling:** 20k prompts × 2 samples with vLLM takes minutes.
+- **Judge (72B VLM, vLLM, 4 GPUs):** about 40k judgments per round (two orders) at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
+- **Rendering:** negligible if GPU-batched.
+- A full round (sample → render → judge → train → eval) fits comfortably in about half a day.
+
+Scaling to 14B–32B policy is straightforward once the loop is stable.
+
+---
+
+## 11. Suggested repo layout
+
+```
+textcraft/
+  dsl/            # API, sandboxed executor, block palette + states
+  render/         # voxel mesher, multi-view renderer, textures/colors
+  export/         # .schem writer, amulet world writer
+  prompts/        # taxonomy, generation script, dedup, eval split
+  judge/          # pairwise + absolute judge prompts, bias controls, validation-set generator (degradations, mismatches)
+  filters/        # floating/blob/size checks
+  data/           # generated programs, pairs (jsonl), renders
+  train/          # sft.py, dpo.py (TRL + accelerate/deepspeed configs)
+  eval/           # eval harness, win-rate reports
+  scripts/        # run_round.sh orchestrating one DPO round
+```
+
+---
+
+## 12. Milestones
+
+1. **Week 1:** DSL, executor, renderer, `.schem` export. Generate ~10 example programs with a frontier LLM and render them.
+2. **Week 2:** prompt generation, frontier-LLM SFT data, judge harness, auto-generated judge-validation set (~1–2k pairs), judge tuning.
+3. **Week 3:** SFT the 7B model and hit the Phase 2 exit criteria.
+4. **Week 4:** DPO round 1 end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
+5. **Weeks 5–6:** rounds 2–5, n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size.
+
+## 13. Biggest risks
+
+- **Judge quality** is the ceiling of the whole system. Spend the time on judge validation; with no human labels, biases shared by all VLM judges are the main blind spot.
+- **Reward hacking:** size inflation, decorative noise that VLMs like. Mitigate with filters, monitoring, and a held-out judge.
+- **Code validity collapse during DPO:** mitigate with the NLL term, conservative LR, and tracking execution rate.
+- **Rendering legibility:** if the judge can't tell builds apart from the images, nothing downstream works. Validate that the judge can reliably pick a gold build over a degraded version first, as a sanity test.
