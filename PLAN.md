@@ -146,6 +146,20 @@ No human labels. Instead, build a **judge-validation set of ~1,000–2,000 pairs
 
 **Targets:** ≥90% on medium/severe degradations and prompt-mismatch pairs, clearly above 50% on mild ones, and no size bias on size-controlled pairs. Iterate on the judge prompt, view layout, and renderer until you hit them. **This is the highest-leverage week of the project.** A bad judge means DPO optimizes the wrong thing.
 
+**Judge test results (data/judge/pairs_v1, 300 pairs, each judged in both orders):**
+
+| Judge | Strict (both orders right) | Accuracy on kept pairs | Medium (strict / kept) | Severe | Mismatch | Size-trap bias | $/1k judgments |
+|---|---|---|---|---|---|---|---|
+| GLM-5.3 Flash, full-res 1536px (OpenRouter) | **89%** | **96%** | 87% / 95% | 94% / 97% | 100% | 1% | $0.49 |
+| GLM-5.3 Flash, 1024px | 85% | 96% | 84% / 93% | 88% / 97% | 100% | 2% | $0.25 |
+| Qwen3.8-27B, 1024px (OpenRouter) | 82% | 95% | 76% / 91% | 95% / 97% | 100% | 5% | $0.99 |
+| Qwen3.5-9B 4-bit, local MLX, 1024px | 70% | 94% | 57% / 93% | 86% / 98% | 80% | 7% | free (4.3 s each) |
+| Gemma 4 31B, Nemotron 3.5 VL (18-pair pilots) | ~50% | | | | | | dropped |
+
+Position bias was ~50% for all finalists. Full resolution matters: at 1024px judges miss small-scale damage such as flattening (GLM flatten/medium 25% -> 75% at 1536px). Weak spots for every judge: flattened detail (17 pairs; noisy) and mild proportions (likely barely visible).
+
+**Decision:** training judge = GLM-5.3 Flash at 1536px (~$20 per 40k-judgment DPO round); referee = Qwen3.8-27B (different family). The local 9B judge is accurate when consistent but drops too many pairs and fails medium damage, so it isn't used for now.
+
 **Known limitation:** without humans, you can't catch biases that *all* the VLM judges share. Mitigate with the programmatic filters (§7), size monitoring, and an auto-generated gallery each round of the top- and bottom-ranked builds. That's for eyeballing for a minute, not labeling.
 
 ---
