@@ -94,10 +94,12 @@ Then:
 
 DPO only *re-ranks* behavior the model already has. If both candidates crash or are random blobs, the judge's preference carries almost no signal. You need a policy that already produces valid, roughly on-prompt builds most of the time.
 
-**Base model:** an open code model in the 7B–14B range (e.g. a current Qwen-Coder-class model). Start at 7B to iterate fast, then scale up.
+**Policy / base model (decided): a ~3B open code model.** This one model is post-trained and generates the DPO candidates: it samples the 2 candidate builds per prompt, the judge compares them, and DPO updates it. A large open-weight model is the teacher for cold-start SFT data and judge-validation builds (see §5); it never generates candidates. Chosen over 8B for a faster loop and full fine-tuning on the Mac (~48 GB with Adam); expect it to need DPO more, since 100–200-line spatial programs are hard at 3B. Shortlist: current ~3B code/instruct models (pick 2 in step 4 after checking what's newest). Pick between them with a zero-shot run on the 100 trial prompts (execution rate, filter pass rate, renders). Scale to ~8B only once the loop works; nothing else changes.
 
 **SFT data (about 10–30k examples):**
-1. For each training prompt, have a frontier LLM write a DSL program (give it the API docs plus 3–5 example programs, which can themselves be LLM-written and filtered).
+1. For each training prompt, have the **teacher** write a DSL program (give it the API docs plus 3–5 example programs, which can themselves be LLM-written and filtered).
+
+**Teacher (decided): a large open-weight model, not Claude.** We don't distill from Claude. **Chosen: DeepSeek V4.1 Flash** (`deepseek/deepseek-v4.1-flash-1017` on OpenRouter, $0.02 in / $0.20 out per 1M tokens): a sparse MoE with ~552B backbone parameters (~748B including its memory parameters) and only 8B/16B active per token, so it's strong and cheap. Confirm its license allows training on outputs before the SFT run. Validate it with the same 100-prompt trial used for Opus (execution rate, filter pass rate, renders); if quality falls clearly short, GLM-5.3 is the fallback. An earlier 100-build Opus trial was deleted; no Claude-written programs are kept anywhere in the data. Run the trial through a hosted OpenAI-compatible API. For the ~10k run, use the API or self-host with vLLM on GPU credits, whichever is cheaper per 1k programs.
 2. Execute → keep only programs that run, hit a block count within the size bounds, and pass sanity filters (§7).
 3. Render → score each with the VLM judge (absolute 1–10 rubric score) → keep the top ~50–60%.
 
@@ -211,7 +213,7 @@ Slice everything by taxonomy category and size.
 ## 10. Compute estimate (adjust once you share your hardware)
 
 Assuming 8× H100/A100-80GB:
-- **Policy (7B):** SFT takes about 1–3 h. Each DPO round about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
+- **Policy (3B):** SFT takes about 1 h. Each DPO round about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
 - **Sampling:** 20k prompts × 2 samples with vLLM takes minutes.
 - **Judge (72B VLM, vLLM, 4 GPUs):** about 40k judgments per round (two orders) at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
 - **Rendering:** negligible if GPU-batched.
@@ -245,15 +247,15 @@ The dev machine (M5 Max, 128 GB unified memory) can run the whole loop at small 
 
 | Stage | Local tool | Notes |
 |---|---|---|
-| Policy SFT | `mlx-lm` (LoRA, or full fine-tune at 1.5B) | ~1.5B code model; 7B LoRA also fits |
-| Policy sampling | `mlx-lm` generate | batched |
+| Policy SFT | `mlx-lm` (full fine-tune or LoRA) | the ~3B policy; full fine-tune (~48 GB with Adam) fits in 128 GB |
+| Candidate sampling | `mlx-lm` generate | the 3B policy samples 2 candidates per prompt; batched |
 | Rendering | `render/viewer/render.js` | already local |
 | Judge | `mlx-vlm`, ~7B Qwen-VL / Gemma class, 4- or 8-bit | same model as the small-judge test |
 | DPO | `mlx-lm-lora` (community; DPO/ORPO/GRPO) or TRL on MPS as fallback | confirm which works before committing |
 
 Scope:
 1. 1–2k Claude-written SFT programs (run a 100-item trial first and report measured cost per 1k before the full run).
-2. SFT a ~1.5B policy with LoRA; check the Phase 2 exit criteria on a subset of eval prompts.
+2. SFT the ~3B policy (full fine-tune or LoRA); check the Phase 2 exit criteria on a subset of eval prompts.
 3. 1–2 DPO rounds on ~1k prompts × 2 samples, judged by the local VLM in both orders.
 4. Success = execution rate holds and win rate over SFT > 50% under a *different* judge.
 
@@ -263,7 +265,7 @@ Keep data formats backend-neutral (chat-format SFT JSONL; `{prompt, chosen, reje
 
 1. **Week 1:** DSL, executor, renderer, `.schem` export. Generate ~10 example programs with a frontier LLM and render them.
 2. **Week 2:** prompt generation, frontier-LLM SFT data, judge harness, auto-generated judge-validation set (~1–2k pairs), judge tuning.
-3. **Week 3:** SFT the 7B model and hit the Phase 2 exit criteria.
+3. **Week 3:** SFT the 3B model and hit the Phase 2 exit criteria.
 4. **Week 4:** DPO round 1 end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
 5. **Weeks 5–6:** rounds 2–5, n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size.
 

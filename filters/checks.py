@@ -8,8 +8,9 @@ Checks:
 - floating junk: blocks in small (< 8 blocks) ungrounded clumps, using 26-connectivity
 - hovering parts: blocks not connected to the ground even when one-block gaps are bridged. A strict
   6-connected floating fraction misfires on good builds: pagoda tiers rest on hidden roof interiors
-  and leaf canopies touch branches diagonally. Tuned on data/programs/trial (98 builds): good builds
-  have <= 1.2% junk and ~0% hovering; the damaged test cottage has 4.8% junk.
+  and leaf canopies touch branches diagonally. Thresholds were tuned on an early 98-build trial: good
+  builds had <= 1.2% junk and ~0% hovering; the damaged test cottage has 4.8% junk. Re-check them on
+  the DeepSeek teacher builds.
 - not a solid blob: blocks / bbox volume
 - at least 2 distinct block types (ignoring block states)
 - little clipping against the grid boundary
