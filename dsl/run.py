@@ -11,12 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
-from .executor import REPO, execute_many
+from .executor import execute_many
 
 
 def main() -> None:
@@ -44,10 +42,11 @@ def main() -> None:
             where = f" (line {e['line']})" if e.get("line") else ""
             print(f"FAIL {prog.name}: {e['type']}{where}: {e['message']}")
     if args.render and ok_paths:
-        args.render.mkdir(parents=True, exist_ok=True)
-        node = os.environ.get("TEXTCRAFT_NODE", "node")
-        subprocess.run([node, "render.js", "--out", str(args.render.resolve()), *[str(p.resolve()) for p in ok_paths]],
-                       cwd=REPO / "render" / "viewer", check=True)
+        from render.client import render_builds
+
+        failed = render_builds(ok_paths, args.render)
+        if failed:
+            print(f"FAILED to render: {failed}")
     sys.exit(0 if len(ok_paths) == len(args.programs) else 1)
 
 

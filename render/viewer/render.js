@@ -8,6 +8,9 @@
 // Usage:
 //   node render.js --out <dir> build1.json [build2.json ...]
 //   node render.js --out <dir> --pair a.json b.json      # also writes pair.png: A's 5 views over B's 5 views
+//   --skip-existing   skip builds whose <name>.png already exists in <dir>
+// A build that fails to render is logged and skipped (exit code 2); use render/client.py from Python, which
+// renders in chunks of fresh processes (long sessions slow down and eventually time out).
 
 global.THREE = require('three')
 global.Worker = require('worker_threads').Worker
@@ -209,18 +212,30 @@ async function main () {
   const outDir = args[outIdx + 1]
   args.splice(outIdx, 2)
   const pair = args.includes('--pair')
-  const files = args.filter(a => a !== '--pair')
+  const skipExisting = args.includes('--skip-existing')
+  const files = args.filter(a => a !== '--pair' && a !== '--skip-existing')
   if (pair && files.length !== 2) throw new Error('--pair needs exactly two build files')
   fs.mkdirSync(outDir, { recursive: true })
 
-  const r = new Renderer()
+  let r = new Renderer()
   const sheets = []
   const times = []
+  const failed = []
   for (const file of files) {
     const name = path.basename(file, '.json')
+    if (skipExisting && !pair && fs.existsSync(path.join(outDir, `${name}.png`))) continue
     const build = JSON.parse(fs.readFileSync(file, 'utf8'))
     const t0 = Date.now()
-    const views = await r.render(build)
+    let views
+    try {
+      views = await r.render(build)
+    } catch (e) {
+      // one bad build shouldn't kill a batch: log it, start a fresh renderer, move on
+      console.error(`FAILED ${name}: ${e.message}`)
+      failed.push(name)
+      r = new Renderer()
+      continue
+    }
     const sheet = await tile(views)
     times.push(Date.now() - t0)
     for (const v of views) fs.writeFileSync(path.join(outDir, `${name}_${v.name}.png`), v.png)
@@ -228,6 +243,7 @@ async function main () {
     sheets.push(sheet)
     console.log(`${name}: ${build.blocks.length} blocks, ${times[times.length - 1]} ms`)
   }
+  if (failed.length) console.error(`${failed.length} build(s) failed: ${failed.join(', ')}`)
   if (pair) {
     const p = await pairSheet(sheets[0], sheets[1])
     const name = `${path.basename(files[0], '.json')}_vs_${path.basename(files[1], '.json')}.png`
@@ -236,7 +252,7 @@ async function main () {
   }
   const warm = times.slice(1)
   if (warm.length) console.log(`avg after first build: ${Math.round(warm.reduce((a, b) => a + b, 0) / warm.length)} ms/build`)
-  process.exit(0)
+  process.exit(failed.length ? 2 : 0)
 }
 
 main().catch(e => { console.error(e); process.exit(1) })

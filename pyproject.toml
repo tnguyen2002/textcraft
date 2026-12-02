@@ -14,7 +14,7 @@ dependencies = [
 embed = ["sentence-transformers"]
 
 [tool.setuptools]
-packages = ["prompts", "dsl"]
+packages = ["prompts", "dsl", "filters", "programs", "judge", "render"]
 
 [dependency-groups]
 dev = [

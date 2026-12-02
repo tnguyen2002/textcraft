@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 from collections import Counter
 from pathlib import Path
 
-from dsl.executor import REPO
 from filters import check_build
+from render.client import render_builds
 
 
 def main() -> None:
@@ -64,10 +62,9 @@ def main() -> None:
     print(f"wrote {out}")
 
     if args.render_dir and to_render:
-        args.render_dir.mkdir(parents=True, exist_ok=True)
-        node = os.environ.get("TEXTCRAFT_NODE", "node")
-        subprocess.run([node, "render.js", "--out", str(args.render_dir.resolve()), *(str(p.resolve()) for p in to_render)],
-                       cwd=REPO / "render" / "viewer", check=True)
+        failed = render_builds(to_render, args.render_dir)
+        if failed:
+            print(f"FAILED to render: {failed}")
 
 
 def _reason_key(reason: str) -> str:
