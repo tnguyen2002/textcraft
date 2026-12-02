@@ -35,9 +35,11 @@ roof_gable(x1, z1, x2, z2, y, block, axis="x", overhang=0, gable=None)
     # overhang extends the roof past the footprint; gable="oak_planks" fills the triangular end walls.
 ```
 Also available: `SIZE`, `math` (sin, cos, sqrt, floor, pi, hypot, atan2, ...), a seeded `random`
-(random(), randint(a, b), choice(seq), uniform(a, b), shuffle, sample), and plain Python:
+(random.random(), randint(a, b), choice(seq), uniform(a, b), shuffle, sample), and plain Python:
 variables, arithmetic, `for`/`while`/`if`, `def`, list comprehensions, f-strings, `range`, `min`, `max`, `abs`, ...
-No imports, classes, try/except, or names starting with `_`. The program must finish in 2 seconds.
+`math` and `random` are preloaded (`import math` / `import random` also work); no other imports.
+No classes, try/except, or names starting with `__`. The program must finish in 2 seconds.
+Fire, portals and technical blocks (barrier, light, command blocks) are not allowed; use `campfire`/`soul_campfire` for flames.
 
 ## Example
 ```python

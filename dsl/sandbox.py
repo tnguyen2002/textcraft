@@ -6,8 +6,11 @@ AST, runs the program against a Grid, and reports errors with line numbers.
 
 Allowed: plain Python expressions and statements (assignments, if/for/while, def, lambda, comprehensions,
 f-strings), a fixed set of builtins, `math`, a seeded `random`, and the DSL functions.
-Not allowed: import, class, try/with, global/nonlocal, del, yield/async, and any name or attribute that
-starts with "_" (blocks introspection escapes such as ().__class__), plus str.format/format_map.
+`import math` / `import random` (and `from math import sin`, `import random as r`, ...) are accepted and
+rewritten to bind the safe versions; any other import is rejected.
+Not allowed: class, try/with, global/nonlocal, del, yield/async, names starting with "__", and any
+attribute that starts with "_" (blocks introspection escapes such as ().__class__), plus
+str.format/format_map.
 """
 
 from __future__ import annotations
@@ -45,6 +48,37 @@ class ProgramError(Exception):
         return {"type": self.kind, "message": self.message, "line": self.line}
 
 
+_ALLOWED_MODULES = {"math", "random"}
+
+
+class _RewriteImports(ast.NodeTransformer):
+    """`import math as m` -> `m = math`; `from random import choice as c` -> `c = random.choice`."""
+
+    def _assign(self, node, target: str, value: ast.expr) -> ast.Assign:
+        return ast.copy_location(ast.Assign(targets=[ast.Name(target, ast.Store())], value=value), node)
+
+    def visit_Import(self, node: ast.Import):
+        out = []
+        for a in node.names:
+            if a.name not in _ALLOWED_MODULES:
+                raise ProgramError("Forbidden", f"import {a.name} is not allowed (only math and random)", node.lineno)
+            out.append(self._assign(node, a.asname or a.name, ast.Name(a.name, ast.Load())))
+        return out
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        if node.module not in _ALLOWED_MODULES or node.level:
+            raise ProgramError("Forbidden", f"import from {node.module} is not allowed (only math and random)",
+                               node.lineno)
+        out = []
+        for a in node.names:
+            if a.name == "*":
+                raise ProgramError("Forbidden", f"use 'import {node.module}' instead of 'from {node.module} import *'",
+                                   node.lineno)
+            out.append(self._assign(node, a.asname or a.name,
+                                    ast.Attribute(ast.Name(node.module, ast.Load()), a.name, ast.Load())))
+        return out
+
+
 def check_ast(source: str) -> ast.Module:
     if len(source) > MAX_SOURCE_CHARS:
         raise ProgramError("TooLong", f"program longer than {MAX_SOURCE_CHARS} characters")
@@ -52,18 +86,19 @@ def check_ast(source: str) -> ast.Module:
         tree = ast.parse(source, filename="<program>")
     except SyntaxError as e:
         raise ProgramError("SyntaxError", e.msg, e.lineno) from None
+    tree = ast.fix_missing_locations(_RewriteImports().visit(tree))
     for node in ast.walk(tree):
         line = getattr(node, "lineno", None)
         if not isinstance(node, _ALLOWED_NODES):
             raise ProgramError("Forbidden", f"{type(node).__name__} is not allowed", line)
-        if isinstance(node, ast.Name) and node.id.startswith("_"):
-            raise ProgramError("Forbidden", f"names starting with '_' are not allowed ({node.id})", line)
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise ProgramError("Forbidden", f"names starting with '__' are not allowed ({node.id})", line)
         if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in _DENIED_ATTRS):
             raise ProgramError("Forbidden", f"attribute .{node.attr} is not allowed", line)
         if isinstance(node, ast.FunctionDef) and node.decorator_list:
             raise ProgramError("Forbidden", "decorators are not allowed", line)
-        if isinstance(node, ast.arg) and node.arg.startswith("_"):
-            raise ProgramError("Forbidden", "argument names starting with '_' are not allowed", line)
+        if isinstance(node, ast.arg) and node.arg.startswith("__"):
+            raise ProgramError("Forbidden", "argument names starting with '__' are not allowed", line)
     return tree
 
 
@@ -84,14 +119,19 @@ class _Random:
         r = _random.Random(seed)
         self.random, self.randint, self.uniform = r.random, r.randint, r.uniform
         self.choice, self.choices, self.shuffle, self.sample = r.choice, r.choices, r.shuffle, r.sample
-        self.seed = r.seed
+        self.randrange, self.gauss, self.seed = r.randrange, r.gauss, r.seed
+
+    def __call__(self) -> float:  # random() as shorthand for random.random()
+        return self.random()
 
 
 def namespace(grid: Grid, seed: int = 0) -> dict:
     ns = {"__builtins__": dict(_SAFE_BUILTINS)}
     ns["__builtins__"]["print"] = lambda *a, **k: None
+    rnd = _Random(seed)
     ns.update(
-        math=_MATH, random=_Random(seed), SIZE=grid.size,
+        math=_MATH, random=rnd, SIZE=grid.size,
+        choice=rnd.choice, randint=rnd.randint, uniform=rnd.uniform,  # common bare uses
         place=grid.place, fill=grid.fill, walls=grid.walls, clear=grid.clear, line=grid.line,
         cylinder=grid.cylinder, sphere=grid.sphere, dome=grid.dome, roof_gable=grid.roof_gable,
     )

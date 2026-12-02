@@ -228,6 +228,29 @@ fill(0, 0, 0, 1, 0, 1, blocks[1])
     assert r["stats"]["blocks"] > 40 and r["stats"]["bbox"]["size"][1] == 3
 
 
+def test_allowed_imports_and_random_conveniences():
+    src = """
+import math
+import random as rnd
+from random import choice as pick
+from math import sin, pi
+for _ in range(3):
+    place(randint(0, 9), 0, int(5 + 3 * sin(pi / 2)), pick(["stone", "dirt"]))
+x = random() + rnd.random() + uniform(0, 1)
+place(0, 0, 0, choice(["short_grass"]))
+"""
+    r = run_program(src)
+    assert r["ok"], r["error"]
+    assert "grass" in r["build"]["palette"]
+
+
+@pytest.mark.parametrize("src", ["import os", "from os import path", "from math import *",
+                                 "import random.os", "from . import x"])
+def test_other_imports_rejected(src):
+    r = run_program(src)
+    assert not r["ok"] and r["error"]["type"] in ("Forbidden", "SyntaxError")
+
+
 def test_random_is_deterministic():
     src = "for i in range(50): place(random.randint(0, 30), 0, random.randint(0, 30), 'stone')"
     assert run_program(src)["build"] == run_program(src)["build"]

@@ -23,6 +23,9 @@ DENIED = {
     "end_gateway", "nether_portal", "bubble_column", "fire", "soul_fire", "frosted_ice", "spawner",
 }
 
+# Names from newer Minecraft versions -> their 1.20.1 equivalent.
+ALIASES = {"short_grass": "grass"}
+
 _BLOCK_RE = re.compile(r"^(?:minecraft:)?([a-z0-9_]+)(?:\[([^\]]*)\])?$")
 
 
@@ -67,6 +70,7 @@ def canonical(block: str, **extra) -> str | None:
     if not isinstance(block, str):
         raise BlockError(f"block must be a string, got {type(block).__name__}")
     name, props = _parse(block)
+    name = ALIASES.get(name, name)
     if name == "air":
         return None
     t = table()
