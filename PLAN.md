@@ -167,7 +167,7 @@ These also become eval metrics.
 for round in 1..R (R≈3–5):
     prompts   = sample 10–20k fresh train prompts
     for each prompt:
-        cand_A, cand_B = policy.sample(prompt, n=2, temperature≈0.9, top_p≈0.95)
+        cand_A, cand_B = policy.sample(prompt, n=2, temperature=1.0–1.5, min_p=0.05–0.1)
         execute + filter both
         render both
         winner = judge(A,B) and judge(B,A)   # keep only consistent, non-tie
@@ -175,6 +175,8 @@ for round in 1..R (R≈3–5):
     policy = DPO(policy, ref=policy_at_round_start, pairs)
     evaluate on frozen eval set
 ```
+
+**Sampling temperature 1.0–1.5 (decided: high):** the two candidates must differ substantially, or the judge's choice carries little signal and many pairs end up as ties or inconsistent verdicts. Use **min_p** truncation (0.05–0.1) instead of top_p. min_p scales the cutoff to the top token's probability, which keeps code coherent at temperatures where top_p sampling breaks syntax. In round 1, sweep temperature ∈ {1.0, 1.2, 1.5} on ~200 prompts and use the highest one that keeps execution rate ≥ ~70%. Re-check each round. Then track execution rate every round: a candidate that fails the filters (§7) simply loses its pair, and pairs where both fail are dropped. If execution rate drops, raise min_p before lowering temperature.
 
 **Why iterative/online:** pairs sampled from the *current* policy are far more informative than one big static offline dataset, and gains compound across rounds (cf. Iterative DPO / Self-Rewarding LM literature).
 
@@ -236,6 +238,26 @@ textcraft/
 ```
 
 ---
+
+### Local-first milestone (Apple silicon, before renting GPUs)
+
+The dev machine (M5 Max, 128 GB unified memory) can run the whole loop at small scale. Prove the loop end to end here first; the GPU run then changes only scale and the trainer/sampler backend.
+
+| Stage | Local tool | Notes |
+|---|---|---|
+| Policy SFT | `mlx-lm` (LoRA, or full fine-tune at 1.5B) | ~1.5B code model; 7B LoRA also fits |
+| Policy sampling | `mlx-lm` generate | batched |
+| Rendering | `render/viewer/render.js` | already local |
+| Judge | `mlx-vlm`, ~7B Qwen-VL / Gemma class, 4- or 8-bit | same model as the small-judge test |
+| DPO | `mlx-lm-lora` (community; DPO/ORPO/GRPO) or TRL on MPS as fallback | confirm which works before committing |
+
+Scope:
+1. 1–2k Claude-written SFT programs (run a 100-item trial first and report measured cost per 1k before the full run).
+2. SFT a ~1.5B policy with LoRA; check the Phase 2 exit criteria on a subset of eval prompts.
+3. 1–2 DPO rounds on ~1k prompts × 2 samples, judged by the local VLM in both orders.
+4. Success = execution rate holds and win rate over SFT > 50% under a *different* judge.
+
+Keep data formats backend-neutral (chat-format SFT JSONL; `{prompt, chosen, rejected}` DPO JSONL) and hide the trainer/sampler behind a thin interface (MLX locally, TRL + vLLM on CUDA), so moving to GPUs is a config change. MLX LoRA adapters can be fused and exported to Hugging Face format.
 
 ## 12. Milestones
 

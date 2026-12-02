@@ -13,4 +13,13 @@ dependencies = [
 embed = ["sentence-transformers"]
 
 [tool.setuptools]
-packages = ["prompts"]
+packages = ["prompts", "dsl"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
