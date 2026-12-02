@@ -1,0 +1,16 @@
+lmstudio-community/Qwen3.5-4B-MLX-4bit: 100 sampled, generating 100
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 3868.57it/s]
+  8/100  executed 3/8  174 tok/s  2.6 min
+  16/100  executed 4/16  170 tok/s  5.0 min
+  24/100  executed 5/24  163 tok/s  7.2 min
+  32/100  executed 5/32  166 tok/s  9.6 min
+  40/100  executed 6/40  167 tok/s  12.1 min
+  48/100  executed 9/48  168 tok/s  14.6 min
+  56/100  executed 10/56  171 tok/s  17.3 min
+  64/100  executed 11/64  173 tok/s  19.9 min
+  72/100  executed 11/72  173 tok/s  21.8 min
+  80/100  executed 12/80  171 tok/s  24.0 min
+  88/100  executed 12/88  173 tok/s  26.8 min
+  96/100  executed 12/96  141 tok/s  35.5 min
+  100/100  executed 12/100  34 tok/s  154.6 min
+done: 12/100 executed, 3131 tokens/prompt

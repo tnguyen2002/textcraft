@@ -76,6 +76,8 @@ function stateId (blockString) {
 }
 
 function bounds (blocks) {
+  // an empty build would give infinite bounds and an endless ground-fill loop in buildWorld
+  if (!blocks.length) throw new Error('empty build (no blocks)')
   const min = [Infinity, Infinity, Infinity]
   const max = [-Infinity, -Infinity, -Infinity]
   for (const [x, y, z] of blocks) {

@@ -38,7 +38,8 @@ def main() -> None:
             row.update(passed=res["pass"], reasons=res["reasons"], metrics=res["metrics"])
             for reason in res["reasons"]:
                 reasons[_reason_key(reason)] += 1
-            to_render.append(builds_dir / f"{r['id']}.json")
+            if build["blocks"]:  # empty builds fail the filters and can't be rendered
+                to_render.append(builds_dir / f"{r['id']}.json")
         else:
             row.update(passed=False, reasons=[f"execution: {r['attempts'][-1]['error']['type']}"], metrics={})
             reasons[f"execution: {r['attempts'][-1]['error']['type']}"] += 1

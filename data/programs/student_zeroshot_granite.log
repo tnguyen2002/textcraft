@@ -1,0 +1,16 @@
+mlx-community/granite-4.1-3b-4bit: 100 sampled, generating 100
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 3128.08it/s]
+  8/100  executed 1/8  184 tok/s  0.6 min
+  16/100  executed 1/16  187 tok/s  1.1 min
+  24/100  executed 2/24  179 tok/s  1.8 min
+  32/100  executed 3/32  181 tok/s  2.5 min
+  40/100  executed 4/40  180 tok/s  3.0 min
+  48/100  executed 4/48  179 tok/s  3.7 min
+  56/100  executed 4/56  179 tok/s  4.2 min
+  64/100  executed 4/64  178 tok/s  4.7 min
+  72/100  executed 5/72  180 tok/s  5.3 min
+  80/100  executed 5/80  180 tok/s  5.9 min
+  88/100  executed 5/88  181 tok/s  6.4 min
+  96/100  executed 5/96  181 tok/s  7.1 min
+  100/100  executed 5/100  178 tok/s  7.5 min
+done: 5/100 executed, 797 tokens/prompt
