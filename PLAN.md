@@ -86,6 +86,7 @@ Generate with a strong LLM from a **combinatorial taxonomy** so prompts stay div
 Then:
 - Deduplicate by embedding similarity (cosine > 0.9 → drop).
 - Hold out **500 eval prompts**, stratified by category and size. Freeze them and never train on them.
+  - **Split (Dec 3, 2026):** `data/eval/prompts200.jsonl` (200) is the **validation** set, used to compare checkpoints between rounds. `data/eval/test300.jsonl` (the other 300) is the **test** set: untouched by training, model selection and judge validation. Run it only for the final evaluation, with both GLM-5.3 Flash and the Qwen3.8-27B referee.
 - Tag each prompt with its taxonomy metadata so you can slice results later ("DPO helped houses but hurt creatures").
 
 ---
