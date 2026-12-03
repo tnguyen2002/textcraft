@@ -17,7 +17,8 @@ VIEWER = Path(__file__).resolve().parent / "viewer"
 
 
 def render_builds(paths, out_dir, chunk: int = 50, node: str | None = None) -> list[str]:
-    node = node or os.environ.get("TEXTCRAFT_NODE", "node")
+    node22 = "/opt/homebrew/opt/node@22/bin/node"  # the native gl/canvas modules are built for Node 22
+    node = node or os.environ.get("TEXTCRAFT_NODE") or (node22 if os.path.exists(node22) else "node")
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     todo = [str(Path(p).resolve()) for p in paths if not (out_dir / f"{Path(p).stem}.png").exists()]

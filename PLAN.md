@@ -112,9 +112,23 @@ Picked Qwen3.5-4B: more programs run, the ones that run resemble the prompt, and
 2. Execute → keep only programs that run, hit a block count within the size bounds, and pass sanity filters (§7).
 3. Render → score each with the VLM judge (absolute 1–10 rubric score) → keep the top ~50–60%.
 
-**Training:** standard SFT (TRL `SFTTrainer`), full fine-tune or LoRA r=64, 2–3 epochs, loss on completion tokens only.
+**Training:** standard SFT with Halo (subclasses TRL's `SFTTrainer`), full fine-tune or LoRA r=64, 2–3 epochs, loss on completion tokens only.
 
 **Exit criteria:** ≥85% execution success on eval prompts, and builds visibly resemble the prompt.
+
+---
+
+**SFT data run (decided, Dec 2026):** DeepSeek with reasoning **off** (`--effort none`), providers pinned to FP8/FP4 (native precision), ~25k train prompts → filters → judge score → keep the best ~10k. Measured on 20–50 train prompts:
+
+| Setting | $/1k programs | Executed | Passed filters |
+|---|---|---|---|
+| medium reasoning, any provider (trial) | $11.15 | 100% | 100% |
+| low reasoning, pinned | $4.41 | 98% | 96% |
+| **reasoning off, pinned** | **$0.54** | 90% | 80% |
+
+Reasoning-off builds are slightly simpler on some prompts but comparable overall (`render/out/prep_reasoning_low_vs_off.jpg`); over-generating and filtering is far cheaper than paying for reasoning. A smaller teacher doesn't help: DeepSeek Flash already has about the lowest output price on OpenRouter, and the student's ceiling is the teacher's quality. OpenRouter's Batch API (`/api/v1/batches`, ~half price, async) can halve this again.
+
+**Training framework (decided): [Halo](https://github.com/whitecircle/halo)** for SFT and preference training (DPO; SMPO/KTO as alternatives), on rented NVIDIA GPUs via Modal (Halo ships Modal support and Qwen3.5 dense recipes; it does not run on Apple silicon). Candidate sampling can stay on the Mac (mlx-lm on the converted checkpoint) or run on vLLM on the same GPU. This replaces mlx-lm/TRL for training.
 
 ---
 

@@ -95,7 +95,7 @@ class Reply:
 
 
 class OpenRouterBackend:
-    def __init__(self, model: str, effort: str) -> None:
+    def __init__(self, model: str, effort: str, quantizations: list[str] | None = None) -> None:
         import openai
 
         key = os.environ.get("OPENROUTER_API_KEY")
@@ -105,6 +105,9 @@ class OpenRouterBackend:
         self.client = openai.AsyncOpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, max_retries=5,
                                          timeout=900)
         self.model, self.effort = model, effort
+        # route only to providers serving the native precision (V4.1 Flash ships FP8 with FP4 experts),
+        # cheapest first; "unknown"-quantization providers are excluded
+        self.provider = {"quantizations": quantizations, "sort": "price"} if quantizations else None
         self.retryable = (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError)
         self.fatal = (openai.BadRequestError, openai.AuthenticationError, openai.PermissionDeniedError,
                       openai.NotFoundError)
@@ -114,7 +117,9 @@ class OpenRouterBackend:
             model=self.model,
             messages=[{"role": "system", "content": SYSTEM}, *messages],
             max_tokens=64000,
-            extra_body={"reasoning": {"effort": self.effort}, "usage": {"include": True}},
+            extra_body={"reasoning": {"enabled": False} if self.effort == "none" else {"effort": self.effort},
+                        "usage": {"include": True},
+                        **({"provider": self.provider} if self.provider else {})},
         )
         if not resp.choices:
             raise RuntimeError(f"empty response: {getattr(resp, 'error', None)}")
@@ -159,7 +164,7 @@ async def generate_one(backend, rec: dict, args) -> tuple[dict, float]:
 
 
 async def run(args) -> None:
-    backend = OpenRouterBackend(args.model, args.effort)
+    backend = OpenRouterBackend(args.model, args.effort, args.quantizations.split(",") if args.quantizations else None)
     rows = [json.loads(l) for l in open(args.prompts)]
     sample = stratified_sample(rows, args.n, args.seed)
     out = Path(args.out)
@@ -179,6 +184,9 @@ async def run(args) -> None:
 
     async def worker(rec: dict) -> None:
         async with sem:
+            if args.budget is not None and stats["cost"] >= args.budget:
+                stats["skipped"] = stats.get("skipped", 0) + 1
+                return
             try:
                 r, cost = await generate_one(backend, rec, args)
             except backend.fatal as e:
@@ -212,6 +220,8 @@ async def run(args) -> None:
     print(f"\ndone: {stats['ok']}/{n} executed ({stats['first_try']} on first try), "
           f"{stats['fail']} failed, {stats['error']} API errors")
     print(f"output tokens: {stats['out_tokens']:,} ({stats['out_tokens'] / max(n, 1):,.0f} per prompt)")
+    if stats.get("skipped"):
+        print(f"budget ${args.budget} reached: {stats['skipped']} prompts not started")
     print(f"cost: ${stats['cost']:.3f}  ->  ${stats['cost'] / max(n, 1) * 1000:.2f} per 1k prompts")
 
 
@@ -221,10 +231,13 @@ def main() -> None:
     p.add_argument("--prompts", default="data/prompts/eval.jsonl")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", required=False)
-    p.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--effort", default="medium", choices=["none", "low", "medium", "high", "xhigh", "max"])
     p.add_argument("--repair", type=int, default=1, help="fix attempts after a failed execution")
     p.add_argument("--concurrency", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--quantizations", default="fp8,fp4",
+                   help="comma list of provider quantizations to allow ('' = any provider)")
+    p.add_argument("--budget", type=float, default=None, help="stop starting new prompts after this many $")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     if args.dry_run:
