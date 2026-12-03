@@ -6,10 +6,11 @@
             and write <round>/dpo.jsonl in Halo's DPO format plus <round>/stats.json
 
 Pair rules (PLAN.md §8):
-  - both candidates fail (no code / crash / filters)          -> dropped
-  - exactly one fails                                          -> the valid one is chosen, no judge call
-  - both valid                                                 -> GLM judge, both orders; kept only if
-                                                                  the two orders agree
+  - with 2 candidates: both valid -> GLM pairwise judge, both orders, kept only if the orders agree
+  - with >2 candidates: valid ones get absolute 1-10 scores; best vs worst (if their scores differ) then
+    goes to the pairwise judge as above (larger quality gaps give a clearer signal)
+  - some valid, some failed (and no judged pair) -> best valid vs a failed one, no judge call
+  - all failed -> dropped
 chosen/rejected are the raw sampled replies (the exact text the policy produced), so DPO scores on-policy
 tokens. --max-fail-frac caps the share of "one failed" pairs so format errors don't swamp build quality.
 
@@ -52,14 +53,19 @@ def cmd_prompts(args) -> None:
 
 def cmd_pairs(args) -> None:
     from judge.run import OpenRouterJudge, parse_verdict, prepared_jpeg
+    from judge.score import Scorer
 
     rd = Path(args.round)
     rows = [json.loads(l) for l in (rd / "samples.jsonl").open()]
+    n_cand = max(len(r["samples"]) for r in rows)
     builds_dir, render_dir = rd / "builds", Path("render/out") / f"dpo_{rd.name}"
     builds_dir.mkdir(exist_ok=True)
+    cache = Path("render/out/judge_cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    cost = {"score": 0.0, "pair": 0.0}
 
     # 1. execute + filter every candidate
-    cands = [(r, k, t) for r in rows for k, t in enumerate(r["samples"][:2])]
+    cands = [(r, k, t) for r in rows for k, t in enumerate(r["samples"])]
     programs = [extract_program(t) or "" for _, _, t in cands]
     results = execute_many(programs)
     status: dict[tuple[str, int], str] = {}
@@ -80,62 +86,99 @@ def cmd_pairs(args) -> None:
                 status[key] = "filtered"
                 reasons.update(f"filter: {x.split(':')[0][:40]}" for x in chk["reasons"])
 
-    # 2. render candidates of prompts where both are valid
-    both = [r for r in rows if status.get((r["id"], 0)) == "ok" and status.get((r["id"], 1)) == "ok"]
-    paths = [builds_dir / f"{r['id']}_{k}.json" for r in both for k in (0, 1)]
-    failed_render = set(render_builds(paths, render_dir, workers=args.workers))
-    both = [r for r in both if not {f"{r['id']}_0", f"{r['id']}_1"} & failed_render]
+    def valid(r: dict) -> list[int]:
+        return [k for k in range(len(r["samples"])) if status.get((r["id"], k)) == "ok"]
 
-    # 3. judge both orders
+    # 2. render every valid candidate of prompts with >= 2 valid candidates
+    multi = [r for r in rows if len(valid(r)) >= 2]
+    paths = [builds_dir / f"{r['id']}_{k}.json" for r in multi for k in valid(r)]
+    for name in render_builds(paths, render_dir, workers=args.workers):
+        rid, k = name.rsplit("_", 1)
+        status[(rid, int(k))] = "render_failed"
+
+    # 3. with more than 2 candidates: absolute scores pick best vs worst
+    scores: dict[tuple[str, int], int | None] = {}
+    if n_cand > 2:
+        async def score_all() -> None:
+            scorer = Scorer(args.judge, args.effort, 2000)
+            sem = asyncio.Semaphore(args.concurrency)
+
+            async def one(r: dict, k: int) -> None:
+                async with sem:
+                    try:
+                        res = await scorer.score(r["prompt"], prepared_jpeg(render_dir / f"{r['id']}_{k}.png", 1536, cache))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"  {r['id']}_{k}: {type(e).__name__}: {e}", file=sys.stderr)
+                        return
+                cost["score"] += res["cost"]
+                scores[(r["id"], k)] = res["score"]
+
+            await asyncio.gather(*(one(r, k) for r in multi for k in valid(r)))
+
+        asyncio.run(score_all())
+    picks: dict[str, tuple[int, int]] = {}  # prompt -> (candidate a, candidate b) to compare pairwise
+    for r in multi:
+        v = valid(r)
+        if len(v) < 2:
+            continue
+        if n_cand <= 2:
+            picks[r["id"]] = (v[0], v[1])
+            continue
+        sv = sorted((scores[(r["id"], k)], k) for k in v if scores.get((r["id"], k)) is not None)
+        if len(sv) >= 2 and sv[-1][0] > sv[0][0]:
+            picks[r["id"]] = (sv[-1][1], sv[0][1])  # best by score, worst by score
+
+    # 4. pairwise judge both orders on the picked pair
     verdicts: dict[str, list[str | None]] = {}
-    cache = Path("render/out/judge_cache")
-    cache.mkdir(parents=True, exist_ok=True)
-    cost = [0.0]
 
     async def judge_all() -> None:
         judge = OpenRouterJudge(args.judge, 2000, args.effort)
         sem = asyncio.Semaphore(args.concurrency)
+        byid = {r["id"]: r for r in rows}
 
-        async def one(r: dict) -> None:
-            a = prepared_jpeg(render_dir / f"{r['id']}_0.png", 1536, cache)
-            b = prepared_jpeg(render_dir / f"{r['id']}_1.png", 1536, cache)
+        async def one(rid: str, ka: int, kb: int) -> None:
+            a = prepared_jpeg(render_dir / f"{rid}_{ka}.png", 1536, cache)
+            b = prepared_jpeg(render_dir / f"{rid}_{kb}.png", 1536, cache)
             out = []
             for x, y, flip in ((a, b, False), (b, a, True)):
                 async with sem:
                     try:
-                        res = await judge.judge(r["prompt"], x, y)
+                        res = await judge.judge(byid[rid]["prompt"], x, y)
                     except Exception as e:  # noqa: BLE001
-                        print(f"  {r['id']}: {type(e).__name__}: {e}", file=sys.stderr)
+                        print(f"  {rid}: {type(e).__name__}: {e}", file=sys.stderr)
                         out.append(None)
                         continue
-                cost[0] += res["cost"]
+                cost["pair"] += res["cost"]
                 w = parse_verdict(res["raw"])["winner"]
-                out.append({"A": "B", "B": "A"}.get(w, w) if flip else w)  # normalize: "A" = candidate 0
-            verdicts[r["id"]] = out
+                out.append({"A": "B", "B": "A"}.get(w, w) if flip else w)  # normalize: "A" = candidate ka
+            verdicts[rid] = out
 
-        await asyncio.gather(*(one(r) for r in both))
+        await asyncio.gather(*(one(rid, ka, kb) for rid, (ka, kb) in picks.items()))
 
     asyncio.run(judge_all())
 
-    # 4. build pairs
+    # 5. build pairs
     rng = random.Random(0)
     judged, onefail, kinds = [], [], Counter()
     for r in rows:
-        s0, s1 = status.get((r["id"], 0)), status.get((r["id"], 1))
-        if s0 == "ok" and s1 == "ok":
-            v = verdicts.get(r["id"], [])
-            if len(v) == 2 and v[0] == v[1] and v[0] in ("A", "B"):
-                c = 0 if v[0] == "A" else 1
-                judged.append((r, c, 1 - c))
+        v = valid(r)
+        bad = [k for k in range(len(r["samples"])) if status.get((r["id"], k)) in ("nocode", "error", "filtered")]
+        if r["id"] in picks:
+            ka, kb = picks[r["id"]]
+            vv = verdicts.get(r["id"], [])
+            if len(vv) == 2 and vv[0] == vv[1] and vv[0] in ("A", "B"):
+                judged.append((r, ka, kb) if vv[0] == "A" else (r, kb, ka))
                 kinds["judged"] += 1
-            else:
-                kinds["judge_inconsistent"] += 1
-        elif (s0 == "ok") != (s1 == "ok"):
-            c = 0 if s0 == "ok" else 1
-            onefail.append((r, c, 1 - c))
-            kinds["one_failed"] += 1
-        else:
-            kinds["both_failed"] += 1
+                continue
+            kinds["judge_inconsistent" if len(vv) == 2 else "not_judged"] += 1
+        elif len(v) >= 2:
+            kinds["scores_tied"] += 1
+        if v and bad and r["id"] not in picks:
+            best = max(v, key=lambda k: scores.get((r["id"], k)) or 0)
+            onefail.append((r, best, rng.choice(bad)))
+            kinds["valid_vs_failed"] += 1
+        elif not v:
+            kinds["all_failed"] += 1
     cap = int(args.max_fail_frac * len(judged) / (1 - args.max_fail_frac)) if args.max_fail_frac < 1 else len(onefail)
     rng.shuffle(onefail)
     pairs = judged + onefail[:cap]
@@ -147,9 +190,10 @@ def cmd_pairs(args) -> None:
                                 "chosen": [{"role": "assistant", "content": r["samples"][c]}],
                                 "rejected": [{"role": "assistant", "content": r["samples"][x]}]}) + "\n")
     cand_status = Counter(status.values())
-    stats = {"prompts": len(rows), "candidates": dict(cand_status),
+    stats = {"prompts": len(rows), "candidates_per_prompt": n_cand, "candidates": dict(cand_status),
              "valid_rate": cand_status["ok"] / max(len(cands), 1), "pairs": dict(kinds),
-             "written": len(pairs), "one_failed_used": min(cap, len(onefail)), "judge_cost": round(cost[0], 4),
+             "written": len(pairs), "valid_vs_failed_used": min(cap, len(onefail)),
+             "score_cost": round(cost["score"], 4), "judge_cost": round(cost["pair"], 4),
              "failure_reasons": dict(reasons.most_common(15))}
     (rd / "stats.json").write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats, indent=1))
