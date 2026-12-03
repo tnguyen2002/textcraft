@@ -1,0 +1,12 @@
+{
+ "win": 91,
+ "loss": 56,
+ "tie": 53,
+ "a_only": 15,
+ "b_only": 35,
+ "neither": 16,
+ "judged": 134,
+ "cost": 0.1414,
+ "prompts": 200,
+ "win_rate_a": 0.5875
+}

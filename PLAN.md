@@ -144,9 +144,14 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 | SFT v1 | 90% | 84% | — | |
 | DPO r1 (2 cand/prompt, 2,278 pairs, lr 1e-6, β 0.1, +0.5 SFT term) | 91% | 80% | **54%** (60–36 when both valid) | eval reward accuracy ~chance, small real gain |
 | DPO r2 (from r1; best-vs-worst of 4, 2,269 pairs, lr 3e-6) | 70% | 56% | 36% | both log-probs fell ~100 nats; lr too high, broke validity |
-| **DPO r2b** (from r1; same r2 pairs, lr 1e-6, thinking-off template) | 90% | 78% | **56%** (65–27 when both valid); 54% vs r1 | current best |
+| **DPO r2b** (from r1; same r2 pairs, lr 1e-6, thinking-off template) | 90% | 78% | **56%** (65–27 when both valid); 54% vs r1 | |
+| **DPO r3** (from r2b; best-vs-worst of 4, 1,900 pairs, 40% valid-vs-failed, lr 1e-6) | 91%* | 82%* | **59%** (76–21 when both valid); 55% vs r2b | **best**; eval loss 0.837 → 0.799, eval acc 0.59, margin +0.28 |
 
-Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r2b (fixed template, lr 1e-6) is the current best checkpoint. Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
+\* with a 6,144-token sampling cap; at 4,096, 19/200 replies were cut off (83% / 74%). Replies grow each round (median 1,681 → 1,871 → 2,358 → 2,491 tokens).
+
+**Final test (300 locked prompts, sampling cap 6,144):** SFT and DPO r3 both execute 90% / pass filters 81%. DPO r3 beats SFT **59% under GLM-5.3 Flash** (97–41 when both valid, 43–43 when only one is valid) and **63% under the independent Qwen3.8-27B referee** (118–40 when both valid), so the gain is not specific to the training judge.
+
+Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r3 is the best checkpoint (`checkpoints/dpo_r3` on the Modal volume `textcraft`). Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
 
 ---
 

@@ -39,7 +39,7 @@ def sample(model: str, messages: list[list[dict]], n: int, temp: float, min_p: f
         p = Path(f"/vol/{model}")
         ckpts = sorted(p.glob("checkpoint-*"), key=lambda c: int(c.name.split("-")[-1]))
         path = str(p if (p / "config.json").exists() or not ckpts else ckpts[-1])
-    llm = LLM(model=path, dtype="bfloat16", max_model_len=6144, gpu_memory_utilization=0.9, seed=seed,
+    llm = LLM(model=path, dtype="bfloat16", max_model_len=8192, gpu_memory_utilization=0.9, seed=seed,
               limit_mm_per_prompt={"image": 0, "video": 0})
     params = SamplingParams(n=n, temperature=temp, min_p=min_p, max_tokens=max_tokens, seed=seed)
     outs = llm.chat(messages, params, chat_template_kwargs={"enable_thinking": False}, use_tqdm=True)
