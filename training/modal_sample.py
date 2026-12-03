@@ -21,13 +21,15 @@ import modal
 app = modal.App("textcraft-sample")
 volume = modal.Volume.from_name("textcraft", create_if_missing=True, version=2)
 image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
+    # CUDA devel base: vLLM/flashinfer JIT-compile some kernels at startup and need nvcc (torch is cu130)
+    modal.Image.from_registry("nvidia/cuda:13.0.3-devel-ubuntu24.04", add_python="3.12")
     .entrypoint([])
-    .env({"HF_HOME": "/vol/hf"})
+    .uv_pip_install("vllm==0.32.0")  # the version Halo pins for rollouts
+    .env({"HF_HOME": "/vol/hf", "CUDA_HOME": "/usr/local/cuda"})
 )
 
 
-@app.function(image=image, gpu=__import__("os").environ.get("TEXTCRAFT_GPU", "B200"), volumes={"/vol": volume}, timeout=4 * 3600)
+@app.function(image=image, gpu=__import__("os").environ.get("TEXTCRAFT_SAMPLE_GPU", "H100"), volumes={"/vol": volume}, timeout=4 * 3600)
 def sample(model: str, messages: list[list[dict]], n: int, temp: float, min_p: float, max_tokens: int,
            seed: int) -> list[list[str]]:
     from vllm import LLM, SamplingParams

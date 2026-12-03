@@ -132,6 +132,10 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 
 ---
 
+**SFT v1 result (Dec 3, 2026):** 10k DeepSeek programs (reasoning off, $5.29) → 8,238 passed filters → GLM 1–10 scores ($2.08) → top 60% (score ≥ 6) = 4,942 rows. Halo full fine-tune of Qwen3.5-4B, 2 epochs, lr 1e-5, one Modal B200: 15 min of training, loss 0.68 → 0.28, eval loss 0.345. On the 100 eval prompts (temp 0.7, min_p 0.05, no system prompt): **93% executed, 87% passed filters** (untrained: 12% / 6%), ~1.7k tokens per reply. Builds now resemble the prompts and often the teacher's (`render/out/sft_v1_comparison.jpg`). Phase 2 exit criteria met.
+
+---
+
 ## 6. Phase 3: VLM judge
 
 ### Judge model
