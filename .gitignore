@@ -15,3 +15,10 @@ render/out/
 .DS_Store
 .idea/
 .vscode/
+
+# large generated runs (kept locally; builds are re-creatable by executing the programs)
+data/programs/sft_v1.jsonl
+data/programs/*_builds/sft_*
+data/programs/sft_v1_builds/
+data/dpo/*/builds/
+data/sft/*/modal.log

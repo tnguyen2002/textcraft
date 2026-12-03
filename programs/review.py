@@ -22,6 +22,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("run", type=Path, help="JSONL written by programs.generate")
     ap.add_argument("--render-dir", type=Path)
+    ap.add_argument("--workers", type=int, default=6, help="parallel renderer processes")
     args = ap.parse_args()
 
     rows = [json.loads(l) for l in args.run.open()]
@@ -63,7 +64,7 @@ def main() -> None:
     print(f"wrote {out}")
 
     if args.render_dir and to_render:
-        failed = render_builds(to_render, args.render_dir)
+        failed = render_builds(to_render, args.render_dir, workers=args.workers)
         if failed:
             print(f"FAILED to render: {failed}")
 

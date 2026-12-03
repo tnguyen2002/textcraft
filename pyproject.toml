@@ -7,6 +7,7 @@ dependencies = [
     "anthropic",
     "mlx-lm>=0.31.3",
     "mlx-vlm>=0.8.2",
+    "modal>=1.6.4",
     "numpy",
     "openai>=3.62.0",
     "pillow>=12.3.0",
@@ -17,7 +18,7 @@ dependencies = [
 embed = ["sentence-transformers"]
 
 [tool.setuptools]
-packages = ["prompts", "dsl", "filters", "programs", "judge", "render"]
+packages = ["prompts", "dsl", "filters", "programs", "judge", "render", "training"]
 
 [dependency-groups]
 dev = [
