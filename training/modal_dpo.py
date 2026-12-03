@@ -84,6 +84,10 @@ def train(round_: str, base: str, out: str, beta: float, lr: float, sft_weight: 
         "logging_steps": 2,
         "logging_first_step": True,
         "report_to": "none",
+        # Qwen3.5's own template with enable_thinking forced off: the prompt then ends in the empty
+        # <think></think> block exactly as at sampling time (the default render ends in "<think>\n")
+        "chat_template": "/data/dpo/qwen3.5-nothink.jinja",
+        "force_chat_template": True,
     }
     if max_steps > 0:
         extra.update(max_steps=max_steps, eval_strategy="no", save_strategy="no")

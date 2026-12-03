@@ -143,8 +143,9 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 | SFT v1 | 90% | 84% | — | |
 | DPO r1 (2 cand/prompt, 2,278 pairs, lr 1e-6, β 0.1, +0.5 SFT term) | 91% | 80% | **54%** (60–36 when both valid) | eval reward accuracy ~chance, small real gain |
 | DPO r2 (from r1; best-vs-worst of 4, 2,269 pairs, lr 3e-6) | 70% | 56% | 36% | both log-probs fell ~100 nats; lr too high, broke validity |
+| **DPO r2b** (from r1; same r2 pairs, lr 1e-6, thinking-off template) | 90% | 78% | **56%** (65–27 when both valid); 54% vs r1 | current best |
 
-Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r1 is the current best checkpoint.
+Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r2b (fixed template, lr 1e-6) is the current best checkpoint. Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
 
 ---
 
