@@ -61,7 +61,8 @@ def find_sheet(build_path: str, image_dirs: list[Path]) -> Path:
 
 
 def prepared_jpeg(sheet: Path, width: int, cache: Path) -> Path:
-    out = cache / f"{sheet.stem}_{width}.jpg"
+    # key on the folder too: different models' renders of the same prompt share a file stem
+    out = cache / f"{sheet.parent.name}__{sheet.stem}_{width}.jpg"
     if not out.exists():
         im = Image.open(sheet).convert("RGB")
         h = round(im.height * width / im.width)
