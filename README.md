@@ -9,6 +9,18 @@ Text → Minecraft build model, post-trained with VLM-judged preferences (2 cand
 - **DSL + executor:** done. AST-whitelisted Python, run in a subprocess with a time limit; auto pane/fence/wall connections and door halves; ~110 programs/s. The model-facing reference is `dsl/spec.md`.
 - **Next:** Claude-written builds for ~100 eval prompts, known-winner judge-validation pairs, small-judge vs Claude-judge comparison.
 
+## Minecraft: `/build` in-game
+
+Type `/build <description>` in Minecraft Java 1.20.1 (Fabric) and the DPO round-3 model generates the build and places it in front of you. Quick start (full steps, costs and config in [mc/README.md](mc/README.md)):
+
+```bash
+uv run modal deploy mc/modal_app.py      # once: vLLM on a Modal H100, scales to zero after 120 s idle
+uv run python -m mc.server               # local build server on http://127.0.0.1:8765
+cd mc/mod && JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew build   # mod jar in mc/mod/build/libs/
+```
+
+Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build small|medium|large <text>`, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
+
 ## Setup on a new machine
 
 Requirements: [uv](https://docs.astral.sh/uv/), **Node 22** (not newer), and an Anthropic API key.
@@ -44,6 +56,7 @@ On headless Linux, the renderer's `gl`/`canvas` packages also need system librar
 | `render/test_builds.py` | hand-made test builds; defines the build JSON format (`palette` + `[x, y, z, i]` blocks) |
 | `render/viewer/render.js` | headless 5-view renderer (prismarine-viewer); `--pair a.json b.json` writes an A-vs-B sheet |
 | `render/viewer/patch-viewer.js` | fixes upstream bugs (stairs treated as air; 1.18+ section offset) |
+| `mc/server.py`, `mc/modal_app.py`, `mc/mod/` | in-game `/build`: local build server, Modal vLLM endpoint, Fabric 1.20.1 mod ([mc/README.md](mc/README.md)) |
 | `data/prompts/` | generated prompt data (`raw.jsonl` before dedup, `train.jsonl`, `eval.jsonl`, `stats.json`) |
 
 ## Common commands

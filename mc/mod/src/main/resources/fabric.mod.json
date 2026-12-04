@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "textcraft-build",
+  "version": "${version}",
+  "name": "Textcraft Build",
+  "description": "/build <description>: generates a build with the textcraft model and places it in front of you.",
+  "authors": ["textcraft"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": { "main": ["dev.textcraft.build.TextcraftBuild"] },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "~1.20.1",
+    "java": ">=17",
+    "fabric-api": "*"
+  }
+}
