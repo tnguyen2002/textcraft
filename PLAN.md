@@ -146,6 +146,10 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 | DPO r2 (from r1; best-vs-worst of 4, 2,269 pairs, lr 3e-6) | 70% | 56% | 36% | both log-probs fell ~100 nats; lr too high, broke validity |
 | **DPO r2b** (from r1; same r2 pairs, lr 1e-6, thinking-off template) | 90% | 78% | **56%** (65–27 when both valid); 54% vs r1 | |
 | **DPO r3** (from r2b; best-vs-worst of 4, 1,900 pairs, 40% valid-vs-failed, lr 1e-6) | 91%* | 82%* | **59%** (76–21 when both valid); 55% vs r2b | **best**; eval loss 0.837 → 0.799, eval acc 0.59, margin +0.28 |
+| DPO r4 (from r3; best-vs-worst of 4, 1,602 pairs, 40% valid-vs-failed, pairs dropped when chosen > 1.3x longer, lr 1e-6) | 88%* | 82%* | **45% vs r3** (34–52 when both valid) | regressed; eval loss 0.872 → 0.862, eval acc 0.66, but chosen log-prob slid −577 → −606 nats; replies got shorter (median 5,780 → 5,395 chars) |
+| DPO r4b (from r3; same r4 candidates, no length guard, 1,819 pairs, SFT weight 1.0, lr 1e-6) | 88%* | 77.5%* | **44% vs r3** (35–48 when both valid) | regressed; eval loss 0.963 → 0.990, eval acc 0.61 → 0.55; chosen log-prob held steady but the preference margin barely moved (+0.03); replies longer (median 6,509 chars) |
+
+Round 4 takeaway: two variants both lose to r3 (45%, 44%), so iterative DPO with this judge has plateaued at r3. A length guard costs quality (GLM rewards detail), and a heavier SFT term keeps log-probs steady but stops preference learning. Further gains likely need a better signal (stronger or ensembled judge, more candidates per prompt) rather than more rounds. GLM scores and verdicts are now saved per round (`judgments.json`), so pairs can be rebuilt with new settings for free.
 
 \* with a 6,144-token sampling cap; at 4,096, 19/200 replies were cut off (83% / 74%). Replies grow each round (median 1,681 → 1,871 → 2,358 → 2,491 tokens).
 

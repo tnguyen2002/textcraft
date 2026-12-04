@@ -1,0 +1,39 @@
+{
+ "prompts": 2500,
+ "candidates_per_prompt": 4,
+ "candidates": {
+  "ok": 7646,
+  "filtered": 1006,
+  "error": 1327,
+  "nocode": 21
+ },
+ "valid_rate": 0.7646,
+ "pairs": {
+  "judged": 1407,
+  "judge_inconsistent": 548,
+  "scores_tied": 344,
+  "valid_vs_failed": 412,
+  "all_failed": 47
+ },
+ "written": 1819,
+ "valid_vs_failed_used": 412,
+ "score_cost": 2.3497,
+ "judge_cost": 2.177,
+ "failure_reasons": {
+  "exec: DSLError": 625,
+  "exec: TypeError": 290,
+  "exec: SyntaxError": 157,
+  "exec: NameError": 104,
+  "exec: ValueError": 72,
+  "filter: nothing touches the ground (lowest y = 1": 38,
+  "exec: UnboundLocalError": 21,
+  "exec: IndexError": 19,
+  "exec: ZeroDivisionError": 19,
+  "filter: floating junk 2.8% > 2.5%": 14,
+  "filter: floating junk 3.2% > 2.5%": 13,
+  "exec: Timeout": 13,
+  "filter: floating junk 3.0% > 2.5%": 13,
+  "filter: nothing touches the ground (lowest y = 2": 10,
+  "filter: floating junk 3.6% > 2.5%": 9
+ }
+}

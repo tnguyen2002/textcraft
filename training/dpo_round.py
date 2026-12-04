@@ -98,7 +98,12 @@ def cmd_pairs(args) -> None:
 
     # 3. with more than 2 candidates: absolute scores pick best vs worst
     scores: dict[tuple[str, int], int | None] = {}
-    if n_cand > 2:
+    saved_path = rd / "judgments.json"  # GLM scores + verdicts, so pairs can be rebuilt with new settings for free
+    saved = json.loads(saved_path.read_text()) if saved_path.exists() else None
+    if saved:
+        scores = {(k.rsplit("_", 1)[0], int(k.rsplit("_", 1)[1])): v for k, v in saved["scores"].items()}
+        print(f"reusing {len(scores)} saved scores and {len(saved['verdicts'])} verdicts from {saved_path}")
+    if n_cand > 2 and not saved:
         async def score_all() -> None:
             scorer = Scorer(args.judge, args.effort, 2000)
             sem = asyncio.Semaphore(args.concurrency)
@@ -155,7 +160,12 @@ def cmd_pairs(args) -> None:
 
         await asyncio.gather(*(one(rid, ka, kb) for rid, (ka, kb) in picks.items()))
 
-    asyncio.run(judge_all())
+    if saved:
+        verdicts = saved["verdicts"]
+    else:
+        asyncio.run(judge_all())
+        saved_path.write_text(json.dumps({"scores": {f"{a}_{b}": v for (a, b), v in scores.items()},
+                                          "verdicts": verdicts}))
 
     # 5. build pairs
     rng = random.Random(0)
@@ -167,7 +177,12 @@ def cmd_pairs(args) -> None:
             ka, kb = picks[r["id"]]
             vv = verdicts.get(r["id"], [])
             if len(vv) == 2 and vv[0] == vv[1] and vv[0] in ("A", "B"):
-                judged.append((r, ka, kb) if vv[0] == "A" else (r, kb, ka))
+                c, x = (ka, kb) if vv[0] == "A" else (kb, ka)
+                # counter DPO's drift toward longer replies: skip wins by a much longer program
+                if args.max_len_ratio and len(r["samples"][c]) > args.max_len_ratio * len(r["samples"][x]):
+                    kinds["too_long_chosen"] += 1
+                    continue
+                judged.append((r, c, x))
                 kinds["judged"] += 1
                 continue
             kinds["judge_inconsistent" if len(vv) == 2 else "not_judged"] += 1
@@ -215,6 +230,9 @@ def main() -> None:
     q.add_argument("--concurrency", type=int, default=24)
     q.add_argument("--workers", type=int, default=6)
     q.add_argument("--max-fail-frac", type=float, default=0.3)
+    q.add_argument("--max-len-ratio", type=float, default=0,
+                   help="drop judged pairs whose chosen reply is more than this many times longer than the rejected "
+                        "(0 = off; 1.3 in round 4 cost quality)")
     args = ap.parse_args()
     {"prompts": cmd_prompts, "pairs": cmd_pairs}[args.cmd](args)
 
