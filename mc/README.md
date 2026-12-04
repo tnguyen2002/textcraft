@@ -26,7 +26,7 @@ The container stops by itself after 120 s idle (`TEXTCRAFT_BUILD_SCALEDOWN`), so
 The cold-start time was measured once, on the very first start; vLLM's compile cache now lives on the volume
 (`/vol/vllm_cache`), so later cold starts may be shorter. The server prints each request's time and cost.
 
-The MLX backend runs on your Mac and costs nothing, but is slower (see below).
+The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start after the server has loaded the model (~10 s).
 
 ## Setup
 
@@ -51,10 +51,15 @@ Options: `--n 3` candidates per batch (sampled in parallel; the first that passe
 **Local MLX backend (free, no Modal):**
 
 ```bash
-uv run modal volume get textcraft checkpoints/dpo_r3/checkpoint-58 ~/textcraft-models/dpo_r3
+mkdir -p ~/textcraft-models/dpo_r3      # ~9 GB; fetch file by file: getting the folder to a new path wrote every file over one path
+for f in model.safetensors config.json generation_config.json chat_template.jinja processor_config.json tokenizer.json tokenizer_config.json; do
+  uv run modal volume get textcraft checkpoints/dpo_r3/checkpoint-58/$f ~/textcraft-models/dpo_r3/$f
+done
 uv run python -m mlx_lm convert --hf-path ~/textcraft-models/dpo_r3 --mlx-path ~/textcraft-models/dpo_r3-mlx
 uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
 ```
+
+Add `-q --q-bits 8` to the convert command for a ~2× smaller, faster model (not evaluated for quality). `--n 1` makes local builds ~3× faster at a higher chance that the program fails.
 
 ### 2. Minecraft + Fabric + the mod
 
