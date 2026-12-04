@@ -28,7 +28,12 @@ FlashInfer and Triton JIT caches there too (`/vol/flashinfer_cache`, `/vol/trito
 
 **Pre-warm:** the mod asks the server to start the GPU when you join a world (`POST /warm`), so it is usually ready
 by your first `/build`. That costs one cold start (~$0.15) per world join even if you don't build, plus ~$0.07 per
-minute idle until you do; turn it off with `"prewarmOnJoin": false`, and use `/build warm` to start it by hand. The server prints each request's time and cost.
+minute idle until you do; turn it off with `"prewarmOnJoin": false`, and use `/build warm` to start it by hand.
+
+**Keep it on:** `/build gpu on` keeps one GPU running (Modal `min_containers=1`), so there are no cold starts at
+all, at **~$4.29/hour whether you build or not**. `/build gpu off` lets it stop again. Safety nets: it is turned
+off when you close the world, and by the server after 30 min without a build (`--gpu-max-idle`), and the
+server resets it to off when it starts. The server prints each request's time and cost.
 
 The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start once the server has loaded the model at startup.
 
@@ -97,6 +102,8 @@ the build server running:
 /build large a gothic cathedral with flying buttresses and a rose window
 /build undo
 /build warm
+/build gpu on      # no cold starts until /build gpu off (~$4.29/hour)
+/build gpu off
 ```
 
 - Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).

@@ -11,6 +11,8 @@ POST /build/stream (same body) -> newline-delimited JSON events, sent while the 
      executed in the sandbox and the change in the build is sent
   {"type": "final", "ok": true, "set": [...], "remove": [...], "info": {...}, "notes": ...}
      the last diff, to the chosen candidate (usually the streamed one), or {"type": "final", "ok": false, ...}
+POST /gpu {"on": true|false} -> keep one GPU container running until turned off (or until --gpu-max-idle
+  minutes pass without a build), or let it scale to zero again
 POST /warm -> starts the model's GPU container in the background (the mod calls it when you join a world)
 GET /health -> {"ok": true, "backend": ...}
 
@@ -37,11 +39,15 @@ import re
 import threading
 import time
 import traceback
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dsl import execute, execute_many
 from filters import check_build
 from programs.generate import extract_program, user_message
+
+# update_autoscaler is deprecated for Functions, but Cls instances (modal 1.7) have no .autoscaler yet
+warnings.filterwarnings("ignore", message=".*update_autoscaler.*")
 
 SIZES = {"small": 16, "medium": 32, "large": 64}
 # Modal on-demand GPU prices in $/s (modal.com/pricing, Dec 2026); only for the cost estimate in replies
@@ -63,6 +69,14 @@ class ModalBackend:
         secs = r["gen_seconds"] + r["load_seconds"]
         r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
         return r
+
+    def keep_on(self, on: bool) -> str:
+        """Keep one GPU container running (min_containers=1) until turned off, or let it scale to zero."""
+        self.builder.update_autoscaler(min_containers=1 if on else 0)
+        if on:
+            self.builder.warm.spawn()  # start it now rather than at the autoscaler's next pass
+            return "GPU kept on (~$4.29/hour on an H100) until /build gpu off"
+        return "GPU off; it stops after 2 min idle"
 
     def warm(self) -> str:
         """Start the GPU container in the background (no-op if one is up); returns at once."""
@@ -103,6 +117,9 @@ class MLXBackend:
 
     def warm(self) -> str:
         return "local model is already loaded"
+
+    def keep_on(self, on: bool) -> str:
+        return "local model: nothing to keep on"
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None,
                every: float = 0.3):
@@ -225,11 +242,32 @@ def pick(ran: list, prefer: int | None = None):
 
 
 class Builder:
-    def __init__(self, backend, n: int, tries: int, temp: float, min_p: float, max_tokens: int) -> None:
+    def __init__(self, backend, n: int, tries: int, temp: float, min_p: float, max_tokens: int,
+                 gpu_max_idle: float = 30 * 60) -> None:
         self.backend, self.n, self.tries = backend, n, tries
         self.temp, self.min_p, self.max_tokens = temp, min_p, max_tokens
+        self.gpu_on, self.gpu_max_idle, self.last_used = False, gpu_max_idle, time.time()
+        self.gpu_lock = threading.Lock()
+
+    def set_gpu(self, on: bool) -> str:
+        with self.gpu_lock:
+            msg = self.backend.keep_on(on)
+            self.gpu_on, self.last_used = on and self.backend.name == "modal", time.time()
+            return msg
+
+    def watchdog(self) -> None:
+        """Turn a kept-on GPU off after gpu_max_idle seconds without a build (forgotten /build gpu on)."""
+        while True:
+            time.sleep(30)
+            if self.gpu_on and time.time() - self.last_used > self.gpu_max_idle:
+                try:
+                    self.set_gpu(False)
+                    print(f"[gpu] off after {self.gpu_max_idle / 60:.0f} min without a build", flush=True)
+                except Exception:
+                    traceback.print_exc()
 
     def build(self, prompt: str, size: str) -> dict:
+        self.last_used = time.time()
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
         messages = [{"role": "user", "content": user_message(rec)}]
@@ -261,6 +299,7 @@ class Builder:
 
     def build_stream(self, prompt: str, size: str, min_interval: float = 0.4):
         """Yield the /build/stream events (see the module docstring)."""
+        self.last_used = time.time()
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
         messages = [{"role": "user", "content": user_message(rec)}]
@@ -326,7 +365,7 @@ def make_handler(builder: Builder):
 
         def do_GET(self) -> None:
             if self.path.rstrip("/") == "/health":
-                self._send(200, {"ok": True, "backend": builder.backend.name})
+                self._send(200, {"ok": True, "backend": builder.backend.name, "gpu_on": builder.gpu_on})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 
@@ -365,6 +404,15 @@ def make_handler(builder: Builder):
                 except Exception as e:
                     traceback.print_exc()
                     return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
+            if path == "/gpu":
+                try:
+                    on = bool(json.loads(raw or b"{}").get("on"))
+                    msg = builder.set_gpu(on)
+                    print(f"[gpu] {msg}", flush=True)
+                    return self._send(200, {"ok": True, "on": builder.gpu_on, "message": msg})
+                except Exception as e:
+                    traceback.print_exc()
+                    return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
             if path not in ("/build", "/build/stream"):
                 return self._send(404, {"ok": False, "error": "not found"})
             try:
@@ -400,6 +448,8 @@ def main() -> None:
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.05)
     ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--gpu-max-idle", type=float, default=30,
+                    help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
     args = ap.parse_args()
 
     if args.backend == "mlx":
@@ -408,7 +458,10 @@ def main() -> None:
         backend = MLXBackend(args.mlx_model)
     else:
         backend = ModalBackend()
-    builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens)
+    builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens, args.gpu_max_idle * 60)
+    if backend.name == "modal":  # a kept-on GPU from before a restart would have no watchdog: reset it
+        builder.set_gpu(False)
+        threading.Thread(target=builder.watchdog, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(builder))
     print(f"textcraft build server ({backend.name}) on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()

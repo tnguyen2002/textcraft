@@ -10,6 +10,7 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.block.Block;
@@ -64,6 +65,7 @@ public class TextcraftBuild implements ModInitializer {
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(5)).build();
     private static volatile String backend = ""; // "mlx" or "modal", from the build server
+    private static volatile boolean gpuOn = false; // this game turned the GPU on with /build gpu on
 
     /** One /build in flight: where the player stood, and (once streaming) what has been placed. */
     private static final class Request {
@@ -106,6 +108,9 @@ public class TextcraftBuild implements ModInitializer {
         config = BuildConfig.load();
         CommandRegistrationCallback.EVENT.register((dispatcher, registries, env) -> register(dispatcher));
         ServerTickEvents.END_SERVER_TICK.register(TextcraftBuild::tick);
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> { // closing the world: don't leave the GPU billing
+            if (gpuOn) setGpuBlocking(false);
+        });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             if (config.prewarmOnJoin) warm(server, handler.player.getUuid(), false);
         });
@@ -115,6 +120,9 @@ public class TextcraftBuild implements ModInitializer {
     private static void register(CommandDispatcher<ServerCommandSource> d) {
         var root = CommandManager.literal("build").requires(s -> s.hasPermissionLevel(2));
         root.then(CommandManager.literal("undo").executes(TextcraftBuild::undo));
+        root.then(CommandManager.literal("gpu")
+                .then(CommandManager.literal("on").executes(c -> gpu(c, true)))
+                .then(CommandManager.literal("off").executes(c -> gpu(c, false))));
         root.then(CommandManager.literal("warm").executes(c -> {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
@@ -171,6 +179,50 @@ public class TextcraftBuild implements ModInitializer {
                 LOG.warn("warm-up reply: {}", e.toString());
             }
         }));
+    }
+
+    /** /build gpu on|off: keep the model's GPU running (no cold starts) until turned off, or let it stop. */
+    private static int gpu(CommandContext<ServerCommandSource> c, boolean on) throws CommandSyntaxException {
+        MinecraftServer server = c.getSource().getServer();
+        UUID player = c.getSource().getPlayerOrThrow().getUuid();
+        JsonObject body = new JsonObject();
+        body.addProperty("on", on);
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/gpu"))).timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((resp, err) -> server.execute(() -> {
+            ServerPlayerEntity pl = server.getPlayerManager().getPlayer(player);
+            if (err != null) {
+                tell(pl, Text.literal("Build server unreachable at " + config.serverUrl).formatted(Formatting.RED));
+                return;
+            }
+            try {
+                JsonObject o = JsonParser.parseString(resp.body()).getAsJsonObject();
+                if (!o.get("ok").getAsBoolean()) {
+                    tell(pl, Text.literal("Could not switch the GPU: " + o.get("error").getAsString()).formatted(Formatting.RED));
+                    return;
+                }
+                gpuOn = o.get("on").getAsBoolean();
+                tell(pl, Text.literal("textcraft: " + o.get("message").getAsString()
+                        + (gpuOn ? ". It also turns off when you close the world, or after 30 min without a build." : ""))
+                        .formatted(gpuOn ? Formatting.YELLOW : Formatting.GRAY));
+            } catch (RuntimeException e) {
+                tell(pl, Text.literal("Could not use the server's reply: " + e).formatted(Formatting.RED));
+            }
+        }));
+        return 1;
+    }
+
+    private static void setGpuBlocking(boolean on) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url("/gpu"))).timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"on\": " + on + "}")).build();
+            HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            gpuOn = on;
+            LOG.info("textcraft-build: GPU {}", on ? "on" : "off");
+        } catch (Exception e) {
+            LOG.warn("could not turn the GPU {}: {} (the server turns it off after 30 min without a build)", on ? "on" : "off", e.toString());
+        }
     }
 
     // ---- request -------------------------------------------------------------------------------------------
