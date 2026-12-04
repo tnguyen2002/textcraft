@@ -42,3 +42,45 @@ def test_reports_failure_after_tries():
 def test_bed_head_goes_toward_facing():
     b = add_bed_heads({"palette": ["red_bed[facing=east]"], "blocks": [[1, 0, 1, 0]]})
     assert [2, 0, 1, 1] in b["blocks"] and b["palette"][1] == "red_bed[facing=east,part=head]"
+
+
+class FakeStream(Fake):
+    def stream(self, messages, n, temp, min_p, max_tokens, accept=None):
+        self.calls += 1
+        text = self.texts[0]
+        for k in range(0, len(text), 7):
+            yield {"texts": [text[:k]], "tokens": [k], "stream_index": 0, "done": False}
+        yield {"texts": self.texts[:n], "tokens": [len(t) for t in self.texts[:n]], "stream_index": 0, "done": True,
+               "gen_seconds": 1.0, "cost_usd": 0.001}
+
+
+def test_runnable_prefix():
+    from mc.server import runnable_prefix
+    assert runnable_prefix("notes only") == (None, False)
+    code, done = runnable_prefix("Plan\n```python\nfill(0,0,0,1,0,1,'stone')\nfor i in range(3):\n    place(i,1,0,'stone')\npla")
+    assert not done and code.strip() == "fill(0,0,0,1,0,1,'stone')"  # the loop may still grow
+    code, done = runnable_prefix("```python\na = 1\nfor i in range(3):\n    place(i,1,0,'stone')\nb = 2\nc")
+    assert code.endswith("place(i,1,0,'stone')\n") and not done
+    assert runnable_prefix("```python\nx = 1\n```")[1]
+
+
+def test_stream_sends_diffs_that_add_up_to_the_final_build():
+    b = Builder(FakeStream([GOOD, BROKEN]), n=2, tries=1, temp=1, min_p=0.05, max_tokens=10)
+    events = list(b.build_stream("a hut", "small", min_interval=0))
+    assert events[0]["type"] == "start" and events[-1]["type"] == "final" and events[-1]["ok"]
+    assert sum(e["type"] == "blocks" for e in events) >= 3  # blocks arrived while "generating"
+    have = {}
+    for e in events:
+        for x, y, z in e.get("remove", []):
+            have.pop((x, y, z))
+        for x, y, z, st in e.get("set", []):
+            have[(x, y, z)] = st
+    full = Builder(Fake([GOOD]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10).build("a hut", "small")
+    want = {(x, y, z): full["palette"][i] for x, y, z, i in full["blocks"]}
+    assert have == want and events[-1]["info"]["blocks"] == len(want)
+
+
+def test_stream_failure_takes_back_streamed_blocks():
+    events = list(Builder(FakeStream([BROKEN]), n=1, tries=2, temp=1, min_p=0.05, max_tokens=10)
+                  .build_stream("a hut", "small", min_interval=0))
+    assert not events[-1]["ok"] and events[-1]["remove"] == []

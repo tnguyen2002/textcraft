@@ -17,14 +17,14 @@ Measured Dec 3 2026 on an H100 ($0.001192/s):
 
 | | time | GPU cost |
 |---|---|---|
-| warm build (container already up), 3 candidates, medium | ~15 s | ~$0.02 |
-| first build after the container was idle (cold start: image + model load) | ~4.3 min | ~$0.27 |
+| warm build (container already up), 3 candidates, medium | ~12–15 s (first blocks after ~1.5 s) | ~$0.02 |
+| first build after the container was idle (cold start: image + model load) | ~3–3.5 min | ~$0.20 |
 | idle tail after your last build (`scaledown_window`, 120 s) | 2 min | ~$0.14 |
 
 So a session of 10 builds costs roughly $0.27 + 10 × $0.02 + $0.14 ≈ **$0.60**; one isolated build ≈ $0.43.
 The container stops by itself after 120 s idle (`TEXTCRAFT_BUILD_SCALEDOWN`), so nothing runs between sessions.
-The cold-start time was measured once, on the very first start; vLLM's compile cache now lives on the volume
-(`/vol/vllm_cache`), so later cold starts may be shorter. The server prints each request's time and cost.
+Cold starts measured 4.3 min the very first time, then 2.9 and 3.3 min once vLLM's compile cache was on the
+volume (`/vol/vllm_cache`). The server prints each request's time and cost.
 
 The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start once the server has loaded the model at startup.
 
@@ -95,13 +95,21 @@ the build server running:
 ```
 
 - Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).
-- Chat shows progress while the model works; then the build is placed over a few ticks.
+- **Blocks stream in while the model writes the program**: each time it finishes a top-level statement, the
+  server runs the program so far in the sandbox and sends the change, so you watch the build go up (the
+  floor first, then walls, roof, details). Parts can change or vanish mid-way when the program carves out or
+  replaces earlier blocks, as it often does. The model writes 3 candidates in parallel and you watch the
+  first; if it fails the quality filters and another passes, the build switches to that one at the end.
+  Set `"stream": false` in the config to wait and place the finished build in one go instead.
+- Chat shows progress while the model works (and during the cold start).
 - The build's lowest layer is at your feet level, centred in front of you, 3 blocks away, with its front
   (the DSL's south side, where the model usually puts the door) turned toward you. Stand on flat ground
   facing an open area.
-- Existing blocks inside the build's bounding box (terrain, trees) are cleared first so rooms are empty.
+- Existing blocks inside the build's bounding box (terrain, trees) are cleared first so rooms are empty
+  (while streaming, as the footprint grows). A streamed build is positioned by the size limit, since its
+  final footprint is unknown when the first blocks arrive, so it can sit a little off-centre.
 - `/build undo` restores what was there before (including chest contents), for your last 5 builds;
-  during placement it stops and takes back what was placed so far.
+  during generation or placement it stops and takes back what was placed so far.
 
 The mod also works on a dedicated Fabric 1.20.1 server (install it in the server's `mods/` folder;
 clients don't need it). The server then calls the build server, so `serverUrl` must be reachable from it.
@@ -113,11 +121,12 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 | key | default | |
 |---|---|---|
 | `serverUrl` | `http://127.0.0.1:8765` | the build server |
+| `stream` | `true` | place blocks while the model writes the program (`false`: place the finished build at once) |
 | `defaultSize` | `medium` | size when the command names none |
 | `gap` | `3` | empty blocks between you and the build |
 | `clearArea` | `true` | clear existing blocks in the build's bounding box |
 | `blocksPerTick` | `4000` | lower it if large builds make the game stutter |
-| `timeoutSeconds` | `420` | how long to wait for the server (cold starts take ~4 min) |
+| `timeoutSeconds` | `420` | how long to wait for the server when `stream` is false (cold starts take ~3–4 min) |
 | `undoDepth` | `5` | builds per player that `/build undo` can take back |
 
 ## Files

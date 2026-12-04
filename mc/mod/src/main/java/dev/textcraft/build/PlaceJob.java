@@ -31,6 +31,8 @@ public class PlaceJob {
     private final List<Op> replaced = new ArrayList<>();
     private final Set<BlockPos> seen = new HashSet<>();
     private int next = 0;
+    /** True while more ops may still arrive (a streamed build); the job is done only once it is closed. */
+    private boolean open = false;
 
     public PlaceJob(ServerWorld world, UUID player, String label, List<Op> ops, boolean record) {
         this.world = world;
@@ -41,7 +43,16 @@ public class PlaceJob {
     }
 
     public boolean done() {
-        return next >= ops.size();
+        return !open && next >= ops.size();
+    }
+
+    /** Keep the job alive while ops are still streaming in. */
+    public void setOpen(boolean open) {
+        this.open = open;
+    }
+
+    public void add(Op op) {
+        ops.add(op);
     }
 
     public int total() {

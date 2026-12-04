@@ -15,8 +15,10 @@ Settings (environment variables at deploy time):
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
+import uuid
 from pathlib import Path
 
 import modal
@@ -51,25 +53,55 @@ def resolve(model: str) -> str:
 class Builder:
     @modal.enter()
     def load(self) -> None:
-        from vllm import LLM
+        from vllm import AsyncEngineArgs, AsyncLLMEngine
 
         t0 = time.time()
-        self.llm = LLM(model=resolve(os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=8192,
-                       gpu_memory_utilization=0.85, limit_mm_per_prompt={"image": 0, "video": 0})
+        self.engine = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(
+            model=resolve(os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=8192,
+            gpu_memory_utilization=0.85, limit_mm_per_prompt={"image": 0, "video": 0}))
         self.load_seconds = time.time() - t0
         self.fresh = True
+        self.tokenizer = None
 
-    @modal.method()
-    def generate(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,
-                 max_tokens: int = 6144, seed: int | None = None) -> dict:
-        """Sample n replies to one chat (thinking off, as in training). Returns texts and timings."""
+    async def _prompt(self, messages: list[dict]) -> str:
+        if self.tokenizer is None:
+            tok = self.engine.get_tokenizer()
+            self.tokenizer = await tok if inspect.isawaitable(tok) else tok
+        return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                                  enable_thinking=False)  # thinking off, as in training
+
+    async def _stream(self, messages, n, temp, min_p, max_tokens, seed, every):
         from vllm import SamplingParams
 
         t0 = time.time()
         params = SamplingParams(n=n, temperature=temp, min_p=min_p, max_tokens=max_tokens, seed=seed)
-        out = self.llm.chat([messages], params, chat_template_kwargs={"enable_thinking": False}, use_tqdm=False)
-        texts = [c.text for c in out[0].outputs]
         cold, self.fresh = self.fresh, False
-        return {"texts": texts, "tokens": [len(c.token_ids) for c in out[0].outputs],
-                "gen_seconds": time.time() - t0, "cold_start": cold,
-                "load_seconds": self.load_seconds if cold else 0.0, "gpu": GPU}
+        texts, tokens = [""] * n, [0] * n  # with n > 1, each streamed output carries only some candidates
+        last = 0.0
+        async for out in self.engine.generate(await self._prompt(messages), params, uuid.uuid4().hex,
+                                              tokenization_kwargs={"add_special_tokens": False}):
+            for c in out.outputs:
+                texts[c.index], tokens[c.index] = c.text, len(c.token_ids)
+            if time.time() - last >= every:
+                last = time.time()
+                yield {"texts": list(texts), "tokens": list(tokens), "done": False}
+        yield {"texts": texts, "tokens": tokens, "done": True, "gen_seconds": time.time() - t0, "cold_start": cold,
+               "load_seconds": self.load_seconds if cold else 0.0, "gpu": GPU}
+
+    @modal.method()
+    async def generate_stream(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,
+                              max_tokens: int = 6144, seed: int | None = None, every: float = 0.3):
+        """Sample n replies to one chat, yielding the texts so far about every `every` seconds.
+
+        Each update: {"texts": [...], "tokens": [...], "done": bool}; the last (done) one adds timings."""
+        async for update in self._stream(messages, n, temp, min_p, max_tokens, seed, every):
+            yield update
+
+    @modal.method()
+    async def generate(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,
+                       max_tokens: int = 6144, seed: int | None = None) -> dict:
+        """Sample n replies to one chat and return them when all are done."""
+        final = None
+        async for final in self._stream(messages, n, temp, min_p, max_tokens, seed, every=1e9):
+            pass
+        return final

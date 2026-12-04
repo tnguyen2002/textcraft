@@ -12,6 +12,9 @@ import java.nio.file.Path;
 public class BuildConfig {
     /** The local build server (mc/server.py in the textcraft repo). */
     public String serverUrl = "http://127.0.0.1:8765";
+    /** Place blocks while the model is still writing the program (false: wait, then place the whole build,
+     *  centred on its real footprint). */
+    public boolean stream = true;
     /** Size used when the command names none: small (16), medium (32) or large (64 blocks max edge). */
     public String defaultSize = "medium";
     /** Empty blocks between the player and the near side of the build. */
@@ -20,7 +23,7 @@ public class BuildConfig {
     public boolean clearArea = true;
     /** Block changes per server tick; lower it if big builds lag the server. */
     public int blocksPerTick = 4000;
-    /** Seconds to wait for the server. A cold start on Modal takes about 4 minutes. */
+    /** Seconds to wait for the server in non-streaming mode. A cold start on Modal takes about 4 minutes. */
     public int timeoutSeconds = 420;
     /** How many builds per player /build undo can take back. */
     public int undoDepth = 5;

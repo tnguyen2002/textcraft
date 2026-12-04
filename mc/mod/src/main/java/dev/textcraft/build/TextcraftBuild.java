@@ -1,6 +1,7 @@
 package dev.textcraft.build;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.brigadier.CommandDispatcher;
@@ -45,22 +46,57 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * /build [small|medium|large] <description>: asks the local textcraft build server for a build and places it
- * in front of the player, facing them. /build undo takes back the last build.
+ * in front of the player, facing them. By default blocks appear while the model is still writing the program
+ * (/build/stream). /build undo takes back the last build, or stops and takes back one in progress.
  */
 public class TextcraftBuild implements ModInitializer {
     public static final Logger LOG = LoggerFactory.getLogger("textcraft-build");
 
+    /** The DSL grid is 64 blocks; builds sit around its centre, so a streamed build is anchored there. */
+    private static final int GRID_CENTRE = 32;
+
     private static BuildConfig config;
-    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(5)).build();
+    private static volatile String backend = ""; // "mlx" or "modal", from the build server
 
-    /** A request waiting for the server, with where the player stood when they asked. */
-    private record Pending(String prompt, String size, ServerWorld world, BlockPos pos, Direction facing,
-                           long startMs, long[] lastNotice) {}
+    /** One /build in flight: where the player stood, and (once streaming) what has been placed. */
+    private static final class Request {
+        final UUID id;
+        final String prompt, size;
+        final ServerWorld world;
+        final BlockPos pos;
+        final Direction facing;
+        final BlockRotation rot;
+        final long startMs;
+        long lastNotice;
+        boolean cancelled;
+        volatile Stream<String> lines;
+        // streaming state (server thread only)
+        PlaceJob job;
+        int ox, oy, oz;
+        final Map<BlockPos, BlockState> desired = new HashMap<>();
+        final Map<String, BlockState> states = new HashMap<>();
+        int[] box; // cleared region so far: minX, maxX, minY, maxY, minZ, maxZ (world coordinates)
+        int unknown;
 
-    private static final Map<UUID, Pending> pending = new HashMap<>();
+        Request(UUID id, String prompt, String size, ServerWorld world, BlockPos pos, Direction facing) {
+            this.id = id;
+            this.prompt = prompt;
+            this.size = size;
+            this.world = world;
+            this.pos = pos;
+            this.facing = facing;
+            this.rot = rotationFor(facing);
+            this.startMs = this.lastNotice = System.currentTimeMillis();
+        }
+    }
+
+    private static final Map<UUID, Request> pending = new HashMap<>();
     private static final List<PlaceJob> jobs = new ArrayList<>();
     private static final Map<UUID, Deque<PlaceJob>> history = new HashMap<>();
 
@@ -69,7 +105,7 @@ public class TextcraftBuild implements ModInitializer {
         config = BuildConfig.load();
         CommandRegistrationCallback.EVENT.register((dispatcher, registries, env) -> register(dispatcher));
         ServerTickEvents.END_SERVER_TICK.register(TextcraftBuild::tick);
-        LOG.info("textcraft-build: server {}", config.serverUrl);
+        LOG.info("textcraft-build: server {} (stream={})", config.serverUrl, config.stream);
     }
 
     private static void register(CommandDispatcher<ServerCommandSource> d) {
@@ -84,103 +120,290 @@ public class TextcraftBuild implements ModInitializer {
         d.register(root);
     }
 
+    // ---- geometry ------------------------------------------------------------------------------------------
+
+    /** Turn the build's south (+z) side, usually its front, toward a player looking `facing`. */
+    private static BlockRotation rotationFor(Direction facing) {
+        return switch (facing) {
+            case SOUTH -> BlockRotation.CLOCKWISE_180;
+            case EAST -> BlockRotation.CLOCKWISE_90;
+            case WEST -> BlockRotation.COUNTERCLOCKWISE_90;
+            default -> BlockRotation.NONE;
+        };
+    }
+
+    /** (x, z) rotated about the origin the way BlockState.rotate turns facings. */
+    private static int[] rotXZ(BlockRotation rot, int x, int z) {
+        return switch (rot) {
+            case CLOCKWISE_90 -> new int[]{-z, x};
+            case CLOCKWISE_180 -> new int[]{-x, -z};
+            case COUNTERCLOCKWISE_90 -> new int[]{z, -x};
+            default -> new int[]{x, z};
+        };
+    }
+
     // ---- request -------------------------------------------------------------------------------------------
+
+    private static String url(String path) {
+        return config.serverUrl.replaceAll("/+$", "") + path;
+    }
 
     private static int request(CommandContext<ServerCommandSource> c, String size) throws CommandSyntaxException {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
         if (pending.containsKey(player.getUuid())) {
-            src.sendError(Text.literal("You already have a build being generated; wait for it to finish."));
+            src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
-        Pending p = new Pending(prompt, size, src.getWorld(), player.getBlockPos(), player.getHorizontalFacing(),
-                System.currentTimeMillis(), new long[]{System.currentTimeMillis()});
-        pending.put(player.getUuid(), p);
+        Request r = new Request(player.getUuid(), prompt, size, src.getWorld(), player.getBlockPos(), player.getHorizontalFacing());
+        pending.put(r.id, r);
         src.sendFeedback(() -> Text.literal("Generating a " + size + " build: ").formatted(Formatting.GRAY)
                 .append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
 
         JsonObject body = new JsonObject();
         body.addProperty("prompt", prompt);
         body.addProperty("size", size);
-        HttpRequest req = HttpRequest.newBuilder(URI.create(config.serverUrl.replaceAll("/+$", "") + "/build"))
+        MinecraftServer server = src.getServer();
+        if (config.stream) startStream(server, r, body);
+        else startPlain(server, r, body);
+        return 1;
+    }
+
+    private static void startStream(MinecraftServer server, Request r, JsonObject body) {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/build/stream")))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                .build(); // no overall timeout: the stream stays open while the model writes
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofLines()).whenComplete((resp, err) -> {
+            if (err != null) {
+                server.execute(() -> unreachable(server, r, err));
+                return;
+            }
+            Thread t = new Thread(() -> readStream(server, r, resp.body()), "textcraft-build-stream");
+            t.setDaemon(true);
+            t.start();
+        });
+    }
+
+    /** Reads the event lines on its own thread and hands each to the server thread. */
+    private static void readStream(MinecraftServer server, Request r, Stream<String> lines) {
+        r.lines = lines;
+        try (lines) {
+            Iterator<String> it = lines.iterator();
+            while (it.hasNext() && !r.cancelled) {
+                String line = it.next();
+                if (line.isBlank()) continue;
+                JsonObject ev = JsonParser.parseString(line).getAsJsonObject();
+                server.execute(() -> onEvent(server, r, ev));
+            }
+        } catch (RuntimeException e) {
+            if (!r.cancelled) LOG.warn("build stream ended: {}", e.toString());
+        }
+        server.execute(() -> { // the stream closed without a final event (server stopped or crashed)
+            if (!r.cancelled && pending.get(r.id) == r) fail(server, r, "the build server closed the connection");
+        });
+    }
+
+    private static void onEvent(MinecraftServer server, Request r, JsonObject ev) {
+        if (r.cancelled || pending.get(r.id) != r) return;
+        String type = ev.get("type").getAsString();
+        switch (type) {
+            case "start" -> {
+                if (ev.has("backend")) backend = ev.get("backend").getAsString();
+                int maxEdge = ev.get("max_edge").getAsInt();
+                // anchor: the grid centre lands centred in front of the player, gap + half the size limit away
+                int[] c = rotXZ(r.rot, GRID_CENTRE, GRID_CENTRE);
+                int reach = config.gap + 1 + maxEdge / 2;
+                r.ox = r.pos.getX() + r.facing.getOffsetX() * reach - c[0];
+                r.oz = r.pos.getZ() + r.facing.getOffsetZ() * reach - c[1];
+                r.oy = r.pos.getY();
+                r.job = new PlaceJob(r.world, r.id, r.prompt, new ArrayList<>(), true);
+                r.job.setOpen(true);
+                jobs.add(r.job);
+            }
+            case "blocks" -> applyDiff(r, ev);
+            case "final" -> {
+                if (!ev.get("ok").getAsBoolean()) {
+                    String err = ev.has("error") ? ev.get("error").getAsString() : "unknown error";
+                    fail(server, r, err);
+                    return;
+                }
+                pending.remove(r.id);
+                applyDiff(r, ev);
+                r.job.setOpen(false);
+                ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
+                tell(pl, summary(ev.has("info") ? ev.getAsJsonObject("info") : new JsonObject(), r.desired.size()));
+                if (r.unknown > 0) tell(pl, Text.literal(r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
+            }
+            default -> { } // "progress": the periodic chat note covers it
+        }
+    }
+
+    /** Queue one diff: removals, then clearing any newly covered part of the bounding box, then new blocks. */
+    private static void applyDiff(Request r, JsonObject ev) {
+        if (r.job == null) return;
+        BlockState air = Blocks.AIR.getDefaultState();
+        if (ev.has("remove")) {
+            for (JsonElement e : ev.getAsJsonArray("remove")) {
+                BlockPos p = worldPos(r, e.getAsJsonArray());
+                if (r.desired.remove(p) != null) r.job.add(new PlaceJob.Op(p, air, null));
+            }
+        }
+        if (!ev.has("set")) return;
+        List<PlaceJob.Op> sets = new ArrayList<>();
+        Set<BlockPos> incoming = new HashSet<>();
+        int[] box = r.box == null ? null : r.box.clone();
+        for (JsonElement e : ev.getAsJsonArray("set")) {
+            JsonArray b = e.getAsJsonArray();
+            String s = b.get(3).getAsString();
+            BlockState st = r.states.computeIfAbsent(s, k -> {
+                BlockState parsed = parseState(k);
+                if (parsed == null) r.unknown++;
+                return parsed == null ? air : parsed.rotate(r.rot);
+            });
+            if (st.isAir()) continue;
+            BlockPos p = worldPos(r, b);
+            sets.add(new PlaceJob.Op(p, st, null));
+            incoming.add(p);
+            if (box == null) box = new int[]{p.getX(), p.getX(), r.oy, p.getY(), p.getZ(), p.getZ()};
+            box[0] = Math.min(box[0], p.getX()); box[1] = Math.max(box[1], p.getX());
+            box[3] = Math.max(box[3], p.getY());
+            box[4] = Math.min(box[4], p.getZ()); box[5] = Math.max(box[5], p.getZ());
+        }
+        if (config.clearArea && box != null) { // terrain inside the build's growing footprint gives way, top down
+            int[] old = r.box;
+            for (int y = box[3]; y >= box[2]; y--)
+                for (int x = box[0]; x <= box[1]; x++)
+                    for (int z = box[4]; z <= box[5]; z++) {
+                        if (old != null && x >= old[0] && x <= old[1] && y >= old[2] && y <= old[3] && z >= old[4] && z <= old[5])
+                            continue;
+                        BlockPos p = new BlockPos(x, y, z);
+                        if (!incoming.contains(p) && !r.desired.containsKey(p) && !r.world.getBlockState(p).isAir())
+                            r.job.add(new PlaceJob.Op(p, air, null));
+                    }
+        }
+        r.box = box;
+        for (PlaceJob.Op op : sets) {
+            r.desired.put(op.pos(), op.state());
+            r.job.add(op);
+        }
+    }
+
+    private static BlockPos worldPos(Request r, JsonArray b) {
+        int[] xz = rotXZ(r.rot, b.get(0).getAsInt(), b.get(2).getAsInt());
+        return new BlockPos(r.ox + xz[0], r.oy + b.get(1).getAsInt(), r.oz + xz[1]);
+    }
+
+    private static void unreachable(MinecraftServer server, Request r, Throwable err) {
+        if (pending.get(r.id) != r) return;
+        Throwable cause = err.getCause() != null ? err.getCause() : err;
+        pending.remove(r.id);
+        tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Build server unreachable at " + config.serverUrl
+                + " (" + cause.getClass().getSimpleName() + "). Is `uv run python -m mc.server` running?").formatted(Formatting.RED));
+    }
+
+    /** Generation failed: take back anything already streamed in and tell the player. */
+    private static void fail(MinecraftServer server, Request r, String err) {
+        pending.remove(r.id);
+        r.cancelled = true;
+        if (r.job != null) {
+            jobs.remove(r.job);
+            jobs.add(r.job.undoJob());
+        }
+        tell(server.getPlayerManager().getPlayer(r.id),
+                Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+    }
+
+    private static Text summary(JsonObject info, int placed) {
+        StringBuilder msg = new StringBuilder(placed + " blocks");
+        if (info.has("bbox")) {
+            JsonArray bb = info.getAsJsonArray("bbox");
+            msg.append(" (").append(bb.get(0)).append("×").append(bb.get(1)).append("×").append(bb.get(2)).append(")");
+        }
+        if (info.has("seconds")) msg.append(", generated in ").append(Math.round(info.get("seconds").getAsDouble())).append("s");
+        if (info.has("cost_usd") && info.get("cost_usd").getAsDouble() > 0)
+            msg.append(String.format(Locale.ROOT, ", ~$%.3f GPU", info.get("cost_usd").getAsDouble()));
+        msg.append(". /build undo removes it.");
+        if (info.has("passed_filters") && !info.get("passed_filters").getAsBoolean())
+            msg.append(" (No candidate passed the quality checks; this is the best that ran.)");
+        return Text.literal(msg.toString()).formatted(Formatting.GREEN);
+    }
+
+    // ---- plain (non-streaming) mode: wait for the whole build, centre it on its real bounding box --------------
+
+    private static void startPlain(MinecraftServer server, Request r, JsonObject body) {
+        refreshBackend();
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/build")))
                 .timeout(Duration.ofSeconds(config.timeoutSeconds))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                 .build();
-        MinecraftServer server = src.getServer();
-        UUID id = player.getUuid();
         HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((resp, err) -> server.execute(() -> {
-            Pending mine = pending.remove(id);
-            if (mine == null) return;
-            ServerPlayerEntity pl = server.getPlayerManager().getPlayer(id);
             if (err != null) {
-                Throwable cause = err.getCause() != null ? err.getCause() : err;
-                tell(pl, Text.literal("Build server unreachable at " + config.serverUrl + " (" + cause.getClass().getSimpleName()
-                        + "). Is `uv run python -m mc.server` running?").formatted(Formatting.RED));
+                unreachable(server, r, err);
                 return;
             }
+            if (pending.get(r.id) != r) return;
+            pending.remove(r.id);
+            ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
             try {
-                place(pl, id, mine, JsonParser.parseString(resp.body()).getAsJsonObject());
+                placeWhole(pl, r, JsonParser.parseString(resp.body()).getAsJsonObject());
             } catch (RuntimeException e) {
                 LOG.error("bad build reply", e);
                 tell(pl, Text.literal("Could not use the server's reply: " + e).formatted(Formatting.RED));
             }
         }));
-        return 1;
     }
 
-    private static void place(ServerPlayerEntity player, UUID id, Pending p, JsonObject r) {
-        if (!r.has("ok") || !r.get("ok").getAsBoolean()) {
-            String err = r.has("error") ? r.get("error").getAsString() : "unknown error";
+    /** Ask the build server which backend it runs (best effort) so progress notes don't claim cold starts. */
+    private static void refreshBackend() {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/health"))).timeout(Duration.ofSeconds(5)).GET().build();
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenAccept(resp -> {
+            try {
+                JsonObject o = JsonParser.parseString(resp.body()).getAsJsonObject();
+                if (o.has("backend")) backend = o.get("backend").getAsString();
+            } catch (RuntimeException ignored) {
+            }
+        });
+    }
+
+    private static void placeWhole(ServerPlayerEntity player, Request r, JsonObject resp) {
+        if (!resp.has("ok") || !resp.get("ok").getAsBoolean()) {
+            String err = resp.has("error") ? resp.get("error").getAsString() : "unknown error";
             tell(player, Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
             return;
         }
-        BlockRotation rot = switch (p.facing()) { // turn the build's south (+z) side, usually its front, to the player
-            case SOUTH -> BlockRotation.CLOCKWISE_180;
-            case EAST -> BlockRotation.CLOCKWISE_90;
-            case WEST -> BlockRotation.COUNTERCLOCKWISE_90;
-            default -> BlockRotation.NONE;
-        };
-
-        JsonArray pal = r.getAsJsonArray("palette");
+        JsonArray pal = resp.getAsJsonArray("palette");
         BlockState[] states = new BlockState[pal.size()];
         int unknown = 0;
         for (int i = 0; i < states.length; i++) {
             states[i] = parseState(pal.get(i).getAsString());
             if (states[i] == null) unknown++;
-            else states[i] = states[i].rotate(rot);
+            else states[i] = states[i].rotate(r.rot);
         }
-
-        JsonArray blocks = r.getAsJsonArray("blocks");
+        JsonArray blocks = resp.getAsJsonArray("blocks");
         int n = blocks.size();
-        int[][] rel = new int[n][4];
-        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE, maxY = 0;
-        for (int i = 0; i < n; i++) {
-            JsonArray b = blocks.get(i).getAsJsonArray();
-            int x = b.get(0).getAsInt(), y = b.get(1).getAsInt(), z = b.get(2).getAsInt();
-            int rx, rz;
-            switch (rot) {
-                case CLOCKWISE_90 -> { rx = -z; rz = x; }
-                case CLOCKWISE_180 -> { rx = -x; rz = -z; }
-                case COUNTERCLOCKWISE_90 -> { rx = z; rz = -x; }
-                default -> { rx = x; rz = z; }
-            }
-            rel[i] = new int[]{rx, y, rz, b.get(3).getAsInt()};
-            minX = Math.min(minX, rx); maxX = Math.max(maxX, rx);
-            minZ = Math.min(minZ, rz); maxZ = Math.max(maxZ, rz);
-            maxY = Math.max(maxY, y);
-        }
         if (n == 0) {
             tell(player, Text.literal("The model returned an empty build.").formatted(Formatting.RED));
             return;
         }
-
-        // origin: the build's y = 0 layer at the player's feet, centred in front of them, `gap` blocks away
-        BlockPos at = p.pos();
+        int[][] rel = new int[n][4];
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE, maxY = 0;
+        for (int i = 0; i < n; i++) {
+            JsonArray b = blocks.get(i).getAsJsonArray();
+            int[] xz = rotXZ(r.rot, b.get(0).getAsInt(), b.get(2).getAsInt());
+            int y = b.get(1).getAsInt();
+            rel[i] = new int[]{xz[0], y, xz[1], b.get(3).getAsInt()};
+            minX = Math.min(minX, xz[0]); maxX = Math.max(maxX, xz[0]);
+            minZ = Math.min(minZ, xz[1]); maxZ = Math.max(maxZ, xz[1]);
+            maxY = Math.max(maxY, y);
+        }
+        // the build's y = 0 layer at the player's feet, centred in front of them, `gap` blocks away
+        BlockPos at = r.pos;
         int g = config.gap + 1;
         int ox, oz;
-        switch (p.facing()) {
+        switch (r.facing) {
             case SOUTH -> { ox = at.getX() - Math.floorDiv(minX + maxX, 2); oz = at.getZ() + g - minZ; }
             case EAST -> { oz = at.getZ() - Math.floorDiv(minZ + maxZ, 2); ox = at.getX() + g - minX; }
             case WEST -> { oz = at.getZ() - Math.floorDiv(minZ + maxZ, 2); ox = at.getX() - g - maxX; }
@@ -200,34 +423,18 @@ public class TextcraftBuild implements ModInitializer {
         }
         build.sort((a, b) -> Integer.compare(a.pos().getY(), b.pos().getY())); // bottom up
         if (config.clearArea) { // empty the bounding box first, top down, so terrain doesn't fill the rooms
-            ServerWorld w = p.world();
             for (int y = oy + maxY; y >= oy; y--)
                 for (int x = ox + minX; x <= ox + maxX; x++)
                     for (int z = oz + minZ; z <= oz + maxZ; z++) {
                         BlockPos pos = new BlockPos(x, y, z);
-                        if (!filled.contains(pos) && !w.getBlockState(pos).isAir())
+                        if (!filled.contains(pos) && !r.world.getBlockState(pos).isAir())
                             ops.add(new PlaceJob.Op(pos, Blocks.AIR.getDefaultState(), null));
                     }
         }
         ops.addAll(build);
-
-        PlaceJob job = new PlaceJob(p.world(), id, p.prompt(), ops, true);
-        jobs.add(job);
-
-        JsonObject info = r.has("info") ? r.getAsJsonObject("info") : new JsonObject();
-        StringBuilder msg = new StringBuilder("Placing " + build.size() + " blocks");
-        if (info.has("bbox")) {
-            JsonArray bb = info.getAsJsonArray("bbox");
-            msg.append(" (").append(bb.get(0)).append("×").append(bb.get(1)).append("×").append(bb.get(2)).append(")");
-        }
-        if (info.has("seconds")) msg.append(", generated in ").append(Math.round(info.get("seconds").getAsDouble())).append("s");
-        if (info.has("cost_usd") && info.get("cost_usd").getAsDouble() > 0)
-            msg.append(String.format(Locale.ROOT, ", ~$%.3f GPU", info.get("cost_usd").getAsDouble()));
-        msg.append(". /build undo removes it.");
-        tell(player, Text.literal(msg.toString()).formatted(Formatting.GREEN));
+        jobs.add(new PlaceJob(r.world, r.id, r.prompt, ops, true));
+        tell(player, summary(resp.has("info") ? resp.getAsJsonObject("info") : new JsonObject(), build.size()));
         if (unknown > 0) tell(player, Text.literal(unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
-        if (info.has("passed_filters") && !info.get("passed_filters").getAsBoolean())
-            tell(player, Text.literal("Note: no candidate passed the quality checks; this is the best that ran.").formatted(Formatting.YELLOW));
     }
 
     /** "oak_stairs[facing=east,half=top]" -> BlockState; unknown properties/values are ignored, unknown blocks -> null. */
@@ -258,6 +465,18 @@ public class TextcraftBuild implements ModInitializer {
     private static int undo(CommandContext<ServerCommandSource> c) throws CommandSyntaxException {
         ServerPlayerEntity player = c.getSource().getPlayerOrThrow();
         UUID id = player.getUuid();
+        Request r = pending.remove(id);
+        if (r != null) { // a build still being generated: stop it, and take back whatever was streamed in
+            r.cancelled = true;
+            Stream<String> lines = r.lines;
+            if (lines != null) lines.close();
+            if (r.job != null) {
+                jobs.remove(r.job);
+                jobs.add(r.job.undoJob());
+            }
+            c.getSource().sendFeedback(() -> Text.literal("Stopped: " + r.prompt).formatted(Formatting.GRAY), false);
+            return 1;
+        }
         PlaceJob running = jobs.stream().filter(j -> j.player.equals(id) && !j.label.startsWith("undo ")).findFirst().orElse(null);
         PlaceJob target;
         if (running != null) {
@@ -280,15 +499,18 @@ public class TextcraftBuild implements ModInitializer {
 
     private static void tick(MinecraftServer server) {
         long now = System.currentTimeMillis();
-        for (Map.Entry<UUID, Pending> e : pending.entrySet()) { // progress notes while the model works
-            Pending p = e.getValue();
-            if (now - p.lastNotice()[0] >= 30_000) {
-                p.lastNotice()[0] = now;
-                long secs = (now - p.startMs()) / 1000;
-                String hint = secs < 60 ? " (the first build after a pause also starts the GPU, ~4 min)" : "";
-                tell(server.getPlayerManager().getPlayer(e.getKey()),
-                        Text.literal("Still generating… " + secs + "s" + hint).formatted(Formatting.GRAY));
-            }
+        for (Request r : pending.values()) { // progress notes while the model works
+            if (now - r.lastNotice < 30_000) continue;
+            r.lastNotice = now;
+            long secs = (now - r.startMs) / 1000;
+            String hint;
+            if (!r.desired.isEmpty()) hint = ", " + r.desired.size() + " blocks so far";
+            else if (secs >= 60) hint = "";
+            else if ("modal".equals(backend) || backend.isEmpty() && config.stream)
+                hint = " (the first build after a pause also starts the GPU, ~4 min)";
+            else hint = " (large builds take a few minutes)";
+            tell(server.getPlayerManager().getPlayer(r.id),
+                    Text.literal("Still generating… " + secs + "s" + hint).formatted(Formatting.GRAY));
         }
         int budget = Math.max(1, config.blocksPerTick);
         Iterator<PlaceJob> it = jobs.iterator();

@@ -4,6 +4,13 @@ POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large"}
   -> {"ok": true, "palette": ["stone_bricks", "oak_stairs[facing=east,half=bottom]", ...],
       "blocks": [[x, y, z, palette_index], ...], "notes": ..., "program": ..., "info": {...}}
      Coordinates follow dsl/spec.md: +x east, +z south, +y up, y = 0 is the first layer above the ground.
+POST /build/stream (same body) -> newline-delimited JSON events, sent while the model writes the program:
+  {"type": "start", "size": ..., "max_edge": ..., "backend": ...}
+  {"type": "blocks", "set": [[x, y, z, "blockstate"], ...], "remove": [[x, y, z], ...], "tokens": n}
+     diffs against everything sent so far: each finished top-level statement of the program-so-far is
+     executed in the sandbox and the change in the build is sent
+  {"type": "final", "ok": true, "set": [...], "remove": [...], "info": {...}, "notes": ...}
+     the last diff, to the chosen candidate (usually the streamed one), or {"type": "final", "ok": false, ...}
 GET /health -> {"ok": true, "backend": ...}
 
 Each request formats the prompt exactly like training (programs.generate.user_message, thinking off, no
@@ -22,14 +29,16 @@ Backends:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import random
 import re
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from dsl import execute_many
+from dsl import execute, execute_many
 from filters import check_build
 from programs.generate import extract_program, user_message
 
@@ -48,10 +57,21 @@ class ModalBackend:
         self.builder = modal.Cls.from_name("textcraft-build", "Builder")()
 
     def generate(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int) -> dict:
-        r = self.builder.generate.remote(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens)
+        r = self.builder.generate.remote(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+                                         seed=random.randrange(2**31))  # vLLM's default seed repeats builds
         secs = r["gen_seconds"] + r["load_seconds"]
         r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
         return r
+
+    def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None):
+        """Yield {"texts", "stream_index", "done"}; candidate 0 is the one shown live."""
+        for r in self.builder.generate_stream.remote_gen(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+                                                         seed=random.randrange(2**31)):
+            r["stream_index"] = 0
+            if r["done"]:
+                secs = r["gen_seconds"] + r["load_seconds"]
+                r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
+            yield r
 
 
 class MLXBackend:
@@ -74,6 +94,31 @@ class MLXBackend:
                                   sampler=make_sampler(temp=temp, min_p=min_p))
         return {"texts": resp.texts, "tokens": [len(self.tokenizer.encode(t)) for t in resp.texts],
                 "gen_seconds": time.time() - t0, "cold_start": False, "load_seconds": 0.0, "cost_usd": 0.0}
+
+    def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None,
+               every: float = 0.3):
+        """Candidates one at a time (each streamed live), stopping early at one that `accept` likes."""
+        from mlx_lm import stream_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False)
+        t0, texts, tokens = time.time(), [], []
+        with self.lock:
+            for i in range(n):
+                texts.append("")
+                tokens.append(0)
+                last = 0.0
+                for resp in stream_generate(self.model, self.tokenizer, prompt, max_tokens=max_tokens,
+                                            sampler=make_sampler(temp=temp, min_p=min_p)):
+                    texts[i] += resp.text
+                    tokens[i] += 1
+                    if time.time() - last >= every:
+                        last = time.time()
+                        yield {"texts": list(texts), "tokens": list(tokens), "stream_index": i, "done": False}
+                if accept is not None and accept(texts[i]):
+                    break
+        yield {"texts": texts, "tokens": tokens, "stream_index": len(texts) - 1, "done": True,
+               "gen_seconds": time.time() - t0, "cold_start": False, "load_seconds": 0.0, "cost_usd": 0.0}
 
 
 BED_DIR = {"north": (0, 0, -1), "south": (0, 0, 1), "east": (1, 0, 0), "west": (-1, 0, 0)}
@@ -107,6 +152,69 @@ def notes_of(text: str) -> str:
     return text.split("```", 1)[0].strip()[:400]
 
 
+CODE_START = re.compile(r"```(?:python|py)?[ \t]*\n")
+CONTINUATIONS = ("else", "elif", "except", "finally", ")", "]", "}")
+
+
+def runnable_prefix(text: str) -> tuple[str | None, bool]:
+    """The longest prefix of the (possibly unfinished) code block made of complete top-level statements.
+
+    Returns (code, finished); a statement counts as complete once a later line starts at column 0."""
+    m = CODE_START.search(text)
+    if not m:
+        return None, False
+    code = text[m.end():]
+    if "```" in code:
+        return code[:code.index("```")], True
+    lines = code.split("\n")[:-1]  # the last line may be half written
+    cuts = [k for k in range(1, len(lines)) if lines[k][:1] not in ("", " ", "\t", "#")
+            and not lines[k].startswith(CONTINUATIONS)]
+    for k in reversed(cuts[-3:]):
+        prefix = "\n".join(lines[:k]) + "\n"
+        try:
+            ast.parse(prefix)
+            return prefix, False
+        except SyntaxError:
+            continue
+    return None, False
+
+
+def block_map(build: dict) -> dict[tuple[int, int, int], str]:
+    build = add_bed_heads(build)
+    return {(x, y, z): build["palette"][i] for x, y, z, i in build["blocks"]}
+
+
+def diff(old: dict, new: dict) -> tuple[list, list]:
+    """(set, remove) that turn block map `old` into `new`."""
+    put = [[*p, st] for p, st in new.items() if old.get(p) != st]
+    put.sort(key=lambda b: b[1])  # bottom up
+    gone = [list(p) for p in old if p not in new]
+    return put, gone
+
+
+def evaluate(texts: list[str], max_edge: int):
+    """Execute each candidate; returns (ran, errors) with ran = [(index, passed, text, prog, result, check)]."""
+    programs = [extract_program(t) for t in texts]
+    results = execute_many([p or "" for p in programs])
+    ran, errors = [], []
+    for i, (text, prog, res) in enumerate(zip(texts, programs, results)):
+        if prog is None or not res["ok"]:
+            err = res["error"] if prog else {"type": "NoCode", "message": "no code block"}
+            errors.append(f"{err['type']}: {err['message']}"[:200])
+            continue
+        chk = check_build(res["build"], max_edge, res["stats"].get("clipped", 0))
+        ran.append((i, chk["pass"], text, prog, res, chk))
+    return ran, errors
+
+
+def pick(ran: list, prefer: int | None = None):
+    """The preferred candidate if it passes the filters, else the first that passes, else the first that ran."""
+    for c in ran:
+        if c[0] == prefer and c[1]:
+            return c
+    return next((c for c in ran if c[1]), next((c for c in ran if c[0] == prefer), ran[0]))
+
+
 class Builder:
     def __init__(self, backend, n: int, tries: int, temp: float, min_p: float, max_tokens: int) -> None:
         self.backend, self.n, self.tries = backend, n, tries
@@ -123,34 +231,82 @@ class Builder:
             cost += r.get("cost_usd", 0.0)
             cold |= r.get("cold_start", False)
             gen, load = gen + r["gen_seconds"], load + r.get("load_seconds", 0.0)
-            programs = [extract_program(t) for t in r["texts"]]
-            results = execute_many([p or "" for p in programs])
-            ran = []
-            for text, prog, res in zip(r["texts"], programs, results):
-                tried += 1
-                if prog is None or not res["ok"]:
-                    err = res["error"] if prog else {"type": "NoCode", "message": "no code block"}
-                    errors.append(f"{err['type']}: {err['message']}"[:200])
-                    continue
-                chk = check_build(res["build"], rec["max_edge"], res["stats"].get("clipped", 0))
-                ran.append((chk["pass"], text, prog, res, chk))
+            ran, errs = evaluate(r["texts"], rec["max_edge"])
+            tried += len(r["texts"])
+            errors += errs
             if ran:
-                ok, text, prog, res, chk = next((c for c in ran if c[0]), ran[0])
+                _, ok, text, prog, res, chk = pick(ran)
                 build = add_bed_heads(res["build"])
-                blocks = build["blocks"]
-                bbox = [max(b[k] for b in blocks) - min(b[k] for b in blocks) + 1 for k in range(3)] if blocks else []
                 return {"ok": True, **build, "notes": notes_of(text), "program": prog,
-                        "info": {"size": size, "blocks": len(blocks), "bbox": bbox, "passed_filters": ok,
-                                 "filter_reasons": chk["reasons"], "candidates_tried": tried,
-                                 "seconds": round(time.time() - t0, 1), "cold_start": cold,
-                                 "model_load_seconds": round(load, 1), "generate_seconds": round(gen, 1),
-                                 "cost_usd": round(cost, 4), "backend": self.backend.name}}
+                        "info": self._info(size, build, ok, chk, tried, t0, cold, load, gen, cost)}
         return {"ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:],
                 "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
+
+    def _info(self, size, build, ok, chk, tried, t0, cold, load, gen, cost) -> dict:
+        blocks = build["blocks"]
+        bbox = [max(b[k] for b in blocks) - min(b[k] for b in blocks) + 1 for k in range(3)] if blocks else []
+        return {"size": size, "blocks": len(blocks), "bbox": bbox, "passed_filters": ok,
+                "filter_reasons": chk["reasons"], "candidates_tried": tried, "seconds": round(time.time() - t0, 1),
+                "cold_start": cold, "model_load_seconds": round(load, 1), "generate_seconds": round(gen, 1),
+                "cost_usd": round(cost, 4), "backend": self.backend.name}
+
+    def build_stream(self, prompt: str, size: str, min_interval: float = 0.4):
+        """Yield the /build/stream events (see the module docstring)."""
+        size = size if size in SIZES else "medium"
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
+        messages = [{"role": "user", "content": user_message(rec)}]
+        yield {"type": "start", "size": size, "max_edge": rec["max_edge"], "backend": self.backend.name}
+        t0, cost, cold, tried, errors = time.time(), 0.0, False, 0, []
+        gen = load = 0.0
+        sent: dict = {}  # what the client has now
+
+        def accept(text: str) -> bool:  # MLX: stop sampling at the first candidate that passes the filters
+            ran, _ = evaluate([text], rec["max_edge"])
+            return bool(ran and ran[0][1])
+
+        for _ in range(self.tries):
+            shown, last_exec, last_note, r = "", 0.0, 0.0, None
+            for r in self.backend.stream(messages, self.n, self.temp, self.min_p, self.max_tokens, accept=accept):
+                if r["done"]:
+                    break
+                idx = r["stream_index"]
+                text = r["texts"][idx] if idx < len(r["texts"]) else ""
+                ntok = r["tokens"][idx] if idx < len(r["tokens"]) else 0
+                prefix, _ = runnable_prefix(text)
+                if prefix and prefix != shown and time.time() - last_exec >= min_interval:
+                    last_exec, shown = time.time(), prefix
+                    res = execute(prefix)
+                    if res["ok"]:
+                        new = block_map(res["build"])
+                        put, gone = diff(sent, new)
+                        if put or gone:
+                            sent, last_note = new, time.time()
+                            yield {"type": "blocks", "set": put, "remove": gone, "tokens": ntok}
+                if time.time() - last_note >= 3:
+                    last_note = time.time()
+                    yield {"type": "progress", "tokens": ntok}
+            cost += r.get("cost_usd", 0.0)
+            cold |= r.get("cold_start", False)
+            gen, load = gen + r.get("gen_seconds", 0.0), load + r.get("load_seconds", 0.0)
+            ran, errs = evaluate(r["texts"], rec["max_edge"])
+            tried += len(r["texts"])
+            errors += errs
+            if ran:
+                _, ok, text, prog, res, chk = pick(ran, prefer=r["stream_index"])
+                build = add_bed_heads(res["build"])
+                put, gone = diff(sent, block_map(res["build"]))
+                yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text),
+                       "program": prog, "info": self._info(size, build, ok, chk, tried, t0, cold, load, gen, cost)}
+                return
+        yield {"type": "final", "ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:],
+               "remove": [list(p) for p in sent],
+               "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
 
 
 def make_handler(builder: Builder):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # chunked responses for /build/stream
+
         def _send(self, code: int, obj: dict) -> None:
             body = json.dumps(obj).encode()
             self.send_response(code)
@@ -165,8 +321,33 @@ def make_handler(builder: Builder):
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 
+        def _chunk(self, obj: dict) -> None:
+            data = (json.dumps(obj) + "\n").encode()
+            self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+
+        def _stream(self, prompt: str, size: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for ev in builder.build_stream(prompt, size):
+                    self._chunk(ev)
+                    if ev["type"] == "final":
+                        print(f"[stream] -> ok={ev['ok']} {json.dumps(ev.get('info'))}", flush=True)
+            except (BrokenPipeError, ConnectionResetError):
+                print("[stream] client went away", flush=True)
+                return
+            except Exception as e:
+                traceback.print_exc()
+                self._chunk({"type": "final", "ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
         def do_POST(self) -> None:
-            if self.path.rstrip("/") != "/build":
+            path = self.path.rstrip("/")
+            if path not in ("/build", "/build/stream"):
                 return self._send(404, {"ok": False, "error": "not found"})
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -174,7 +355,9 @@ def make_handler(builder: Builder):
                 if not prompt:
                     return self._send(400, {"ok": False, "error": "empty prompt"})
                 size = str(req.get("size", "medium")).lower()
-                print(f"[build] {size}: {prompt}", flush=True)
+                print(f"[build{'/stream' if path.endswith('stream') else ''}] {size}: {prompt}", flush=True)
+                if path == "/build/stream":
+                    return self._stream(prompt[:1000], size)
                 out = builder.build(prompt[:1000], size)
                 print(f"[build] -> ok={out['ok']} {json.dumps(out.get('info'))}", flush=True)
                 self._send(200, out)
