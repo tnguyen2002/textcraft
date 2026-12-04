@@ -1,0 +1,139 @@
+# /build in Minecraft
+
+Type `/build a cozy medieval cottage with a thatched roof` in a Minecraft world and the trained model
+(DPO round 3, `checkpoints/dpo_r3`) writes a DSL program, the program runs in the sandbox, and the blocks
+appear in front of you, facing you.
+
+```
+Minecraft (Fabric mod, mc/mod)  --HTTP-->  build server (mc/server.py, on this Mac)  --Modal-->  vLLM on an H100 (mc/modal_app.py)
+                                                                                    \--or-->  MLX on this Mac (--backend mlx)
+```
+
+![example: "a cozy medieval cottage with a thatched roof, a chimney and a small fenced garden" (medium)](examples/cottage.png)
+
+## What a /build costs (Modal backend)
+
+Measured Dec 3 2026 on an H100 ($0.001192/s):
+
+| | time | GPU cost |
+|---|---|---|
+| warm build (container already up), 3 candidates, medium | ~15 s | ~$0.02 |
+| first build after the container was idle (cold start: image + model load) | ~4.3 min | ~$0.27 |
+| idle tail after your last build (`scaledown_window`, 120 s) | 2 min | ~$0.14 |
+
+So a session of 10 builds costs roughly $0.27 + 10 × $0.02 + $0.14 ≈ **$0.60**; one isolated build ≈ $0.43.
+The container stops by itself after 120 s idle (`TEXTCRAFT_BUILD_SCALEDOWN`), so nothing runs between sessions.
+The cold-start time was measured once, on the very first start; vLLM's compile cache now lives on the volume
+(`/vol/vllm_cache`), so later cold starts may be shorter. The server prints each request's time and cost.
+
+The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start once the server has loaded the model at startup.
+
+## Setup
+
+### 1. Build server
+
+From the repo root (needs the Modal CLI logged in to the `tnguyen2002` profile, which `uv sync` installs):
+
+```bash
+uv run modal deploy mc/modal_app.py      # once, and again after editing mc/modal_app.py; costs nothing until used
+uv run python -m mc.server               # serves http://127.0.0.1:8765; keep this terminal open
+```
+
+Test it without Minecraft (the first call takes ~4 minutes while the GPU starts):
+
+```bash
+curl -s -X POST localhost:8765/build -H 'Content-Type: application/json' -d '{"prompt": "a small stone watchtower", "size": "small"}' | head -c 300
+```
+
+Options: `--n 3` candidates per batch (sampled in parallel; the first that passes the quality filters wins),
+`--tries 2` batches before giving up, `--port`, `--host 0.0.0.0` to let other machines on your network use it.
+
+**Local MLX backend (free, no Modal):**
+
+```bash
+mkdir -p ~/textcraft-models/dpo_r3      # ~9 GB; fetch file by file: getting the folder to a new path wrote every file over one path
+for f in model.safetensors config.json generation_config.json chat_template.jinja processor_config.json tokenizer.json tokenizer_config.json; do
+  uv run modal volume get textcraft checkpoints/dpo_r3/checkpoint-58/$f ~/textcraft-models/dpo_r3/$f
+done
+uv run python -m mlx_lm convert --hf-path ~/textcraft-models/dpo_r3 --mlx-path ~/textcraft-models/dpo_r3-mlx
+uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
+```
+
+Add `-q --q-bits 8` to the convert command for a ~2× smaller, faster model (not evaluated for quality).
+
+### 2. Minecraft + Fabric + the mod
+
+1. Install **Minecraft Java Edition 1.20.1** (the block list the model was trained on is 1.20.1). In the
+   official launcher, run version 1.20.1 once so its files are downloaded.
+2. Install **Fabric Loader** for 1.20.1: download the installer from https://fabricmc.net/use/installer/,
+   run it, choose *Client*, Minecraft version **1.20.1**, and click Install. This adds a
+   "fabric-loader-1.20.1" profile to the launcher.
+3. Download **Fabric API** for 1.20.1 (e.g. `fabric-api-0.92.x+1.20.1.jar` from
+   https://modrinth.com/mod/fabric-api/versions?g=1.20.1) and put it in your mods folder:
+   `~/Library/Application Support/minecraft/mods/` on macOS, `%APPDATA%\.minecraft\mods\` on Windows.
+4. Build the mod and copy it to the same mods folder. Needs JDK 17 (`brew install openjdk@17`):
+
+   ```bash
+   cd mc/mod
+   JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew build
+   cp build/libs/textcraft-build-0.1.0.jar ~/Library/Application\ Support/minecraft/mods/
+   ```
+
+5. Start the launcher with the **fabric-loader-1.20.1** profile.
+
+### 3. Use it
+
+Create a world with **cheats on** (`/build` needs operator permission, like `/fill`), or in an existing
+world open it to LAN with *Allow Cheats: ON*. A flat creative world is easiest to start with. Then, with
+the build server running:
+
+```
+/build a cozy medieval cottage with a thatched roof and a small garden
+/build small a stone well with a wooden roof
+/build large a gothic cathedral with flying buttresses and a rose window
+/build undo
+```
+
+- Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).
+- Chat shows progress while the model works; then the build is placed over a few ticks.
+- The build's lowest layer is at your feet level, centred in front of you, 3 blocks away, with its front
+  (the DSL's south side, where the model usually puts the door) turned toward you. Stand on flat ground
+  facing an open area.
+- Existing blocks inside the build's bounding box (terrain, trees) are cleared first so rooms are empty.
+- `/build undo` restores what was there before (including chest contents), for your last 5 builds;
+  during placement it stops and takes back what was placed so far.
+
+The mod also works on a dedicated Fabric 1.20.1 server (install it in the server's `mods/` folder;
+clients don't need it). The server then calls the build server, so `serverUrl` must be reachable from it.
+
+### Config
+
+`config/textcraft-build.json` in the Minecraft folder (created on first launch):
+
+| key | default | |
+|---|---|---|
+| `serverUrl` | `http://127.0.0.1:8765` | the build server |
+| `defaultSize` | `medium` | size when the command names none |
+| `gap` | `3` | empty blocks between you and the build |
+| `clearArea` | `true` | clear existing blocks in the build's bounding box |
+| `blocksPerTick` | `4000` | lower it if large builds make the game stutter |
+| `timeoutSeconds` | `420` | how long to wait for the server (cold starts take ~4 min) |
+| `undoDepth` | `5` | builds per player that `/build undo` can take back |
+
+## Files
+
+| Path | What |
+|---|---|
+| `mc/server.py` | HTTP build server: prompt formatting as in training, sampling, sandboxed execution, filters, retries |
+| `mc/modal_app.py` | Modal class serving the checkpoint with vLLM (H100, scales to zero after 120 s idle) |
+| `mc/mod/` | Fabric mod (Java 17, Minecraft 1.20.1, Fabric Loom 1.7, Gradle 8.10) |
+| `mc/mod/src/test/` | JUnit test: every blockstate string from the eval builds (1,253) parses into the exact state; rotation |
+| `mc/examples/` | a build returned by the server and its render |
+
+## Stopping Modal
+
+The container stops itself after 120 s idle. To remove the deployment entirely:
+
+```bash
+uv run modal app stop textcraft-build
+```

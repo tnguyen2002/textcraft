@@ -1,0 +1,44 @@
+package dev.textcraft.build;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** config/textcraft-build.json, written with defaults on first start. */
+public class BuildConfig {
+    /** The local build server (mc/server.py in the textcraft repo). */
+    public String serverUrl = "http://127.0.0.1:8765";
+    /** Size used when the command names none: small (16), medium (32) or large (64 blocks max edge). */
+    public String defaultSize = "medium";
+    /** Empty blocks between the player and the near side of the build. */
+    public int gap = 3;
+    /** Clear existing blocks (terrain, trees) inside the build's bounding box, so rooms are not full of dirt. */
+    public boolean clearArea = true;
+    /** Block changes per server tick; lower it if big builds lag the server. */
+    public int blocksPerTick = 4000;
+    /** Seconds to wait for the server. A cold start on Modal takes about 4 minutes. */
+    public int timeoutSeconds = 420;
+    /** How many builds per player /build undo can take back. */
+    public int undoDepth = 5;
+
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    public static BuildConfig load() {
+        Path path = FabricLoader.getInstance().getConfigDir().resolve("textcraft-build.json");
+        BuildConfig cfg = new BuildConfig();
+        try {
+            if (Files.exists(path)) {
+                BuildConfig read = GSON.fromJson(Files.readString(path), BuildConfig.class);
+                if (read != null) cfg = read;
+            }
+            Files.writeString(path, GSON.toJson(cfg)); // add any new fields with their defaults
+        } catch (IOException | RuntimeException e) {
+            TextcraftBuild.LOG.warn("could not read/write {}: {}", path, e.toString());
+        }
+        return cfg;
+    }
+}
