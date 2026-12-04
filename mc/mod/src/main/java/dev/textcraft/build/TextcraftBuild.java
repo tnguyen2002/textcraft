@@ -11,6 +11,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
@@ -105,12 +106,19 @@ public class TextcraftBuild implements ModInitializer {
         config = BuildConfig.load();
         CommandRegistrationCallback.EVENT.register((dispatcher, registries, env) -> register(dispatcher));
         ServerTickEvents.END_SERVER_TICK.register(TextcraftBuild::tick);
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            if (config.prewarmOnJoin) warm(server, handler.player.getUuid(), false);
+        });
         LOG.info("textcraft-build: server {} (stream={})", config.serverUrl, config.stream);
     }
 
     private static void register(CommandDispatcher<ServerCommandSource> d) {
         var root = CommandManager.literal("build").requires(s -> s.hasPermissionLevel(2));
         root.then(CommandManager.literal("undo").executes(TextcraftBuild::undo));
+        root.then(CommandManager.literal("warm").executes(c -> {
+            warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
+            return 1;
+        }));
         for (String size : new String[]{"small", "medium", "large"}) {
             root.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
                     .executes(c -> request(c, size))));
@@ -140,6 +148,29 @@ public class TextcraftBuild implements ModInitializer {
             case COUNTERCLOCKWISE_90 -> new int[]{z, -x};
             default -> new int[]{x, z};
         };
+    }
+
+    // ---- warm-up -------------------------------------------------------------------------------------------
+
+    /** Ask the build server to start the model's GPU now, so the first /build doesn't wait for a cold start. */
+    private static void warm(MinecraftServer server, UUID player, boolean loud) {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/warm"))).timeout(Duration.ofSeconds(30))
+                .POST(HttpRequest.BodyPublishers.noBody()).build();
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((resp, err) -> server.execute(() -> {
+            ServerPlayerEntity pl = server.getPlayerManager().getPlayer(player);
+            if (err != null) {
+                if (loud) tell(pl, Text.literal("Build server unreachable at " + config.serverUrl).formatted(Formatting.RED));
+                return;
+            }
+            try {
+                JsonObject o = JsonParser.parseString(resp.body()).getAsJsonObject();
+                if (o.has("backend")) backend = o.get("backend").getAsString();
+                if (o.has("message") && (loud || "modal".equals(backend)))
+                    tell(pl, Text.literal("textcraft: " + o.get("message").getAsString()).formatted(Formatting.GRAY));
+            } catch (RuntimeException e) {
+                LOG.warn("warm-up reply: {}", e.toString());
+            }
+        }));
     }
 
     // ---- request -------------------------------------------------------------------------------------------

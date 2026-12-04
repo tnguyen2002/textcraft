@@ -33,8 +33,10 @@ image = (  # same image as training/modal_sample.py
     modal.Image.from_registry("nvidia/cuda:13.0.3-devel-ubuntu24.04", add_python="3.12")
     .entrypoint([])
     .uv_pip_install("vllm==0.32.0")
-    # compile caches on the volume make later cold starts faster
+    # compile/JIT caches on the volume, so a cold start reuses them instead of rebuilding (FlashInfer's
+    # sampling kernel alone took ~100 s of every start when it lived in the container)
     .env({"HF_HOME": "/vol/hf", "CUDA_HOME": "/usr/local/cuda", "VLLM_CACHE_ROOT": "/vol/vllm_cache",
+          "FLASHINFER_WORKSPACE_BASE": "/vol/flashinfer_cache", "TRITON_CACHE_DIR": "/vol/triton_cache",
           "TEXTCRAFT_BUILD_MODEL": MODEL})
 )
 
@@ -96,6 +98,11 @@ class Builder:
         Each update: {"texts": [...], "tokens": [...], "done": bool}; the last (done) one adds timings."""
         async for update in self._stream(messages, n, temp, min_p, max_tokens, seed, every):
             yield update
+
+    @modal.method()
+    async def warm(self) -> dict:
+        """Start a container (loading the model) ahead of the first /build; returns once it is ready."""
+        return {"load_seconds": self.load_seconds, "gpu": GPU}
 
     @modal.method()
     async def generate(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,

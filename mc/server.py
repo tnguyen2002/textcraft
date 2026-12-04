@@ -11,6 +11,7 @@ POST /build/stream (same body) -> newline-delimited JSON events, sent while the 
      executed in the sandbox and the change in the build is sent
   {"type": "final", "ok": true, "set": [...], "remove": [...], "info": {...}, "notes": ...}
      the last diff, to the chosen candidate (usually the streamed one), or {"type": "final", "ok": false, ...}
+POST /warm -> starts the model's GPU container in the background (the mod calls it when you join a world)
 GET /health -> {"ok": true, "backend": ...}
 
 Each request formats the prompt exactly like training (programs.generate.user_message, thinking off, no
@@ -63,6 +64,11 @@ class ModalBackend:
         r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
         return r
 
+    def warm(self) -> str:
+        """Start the GPU container in the background (no-op if one is up); returns at once."""
+        self.builder.warm.spawn()
+        return "starting the GPU (ready in ~1-3 min; it stops after 2 min idle)"
+
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None):
         """Yield {"texts", "stream_index", "done"}; candidate 0 is the one shown live."""
         for r in self.builder.generate_stream.remote_gen(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
@@ -94,6 +100,9 @@ class MLXBackend:
                                   sampler=make_sampler(temp=temp, min_p=min_p))
         return {"texts": resp.texts, "tokens": [len(self.tokenizer.encode(t)) for t in resp.texts],
                 "gen_seconds": time.time() - t0, "cold_start": False, "load_seconds": 0.0, "cost_usd": 0.0}
+
+    def warm(self) -> str:
+        return "local model is already loaded"
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None,
                every: float = 0.3):
@@ -347,10 +356,19 @@ def make_handler(builder: Builder):
 
         def do_POST(self) -> None:
             path = self.path.rstrip("/")
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))  # always drain (keep-alive)
+            if path == "/warm":
+                try:
+                    msg = builder.backend.warm()
+                    print(f"[warm] {msg}", flush=True)
+                    return self._send(200, {"ok": True, "backend": builder.backend.name, "message": msg})
+                except Exception as e:
+                    traceback.print_exc()
+                    return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
             if path not in ("/build", "/build/stream"):
                 return self._send(404, {"ok": False, "error": "not found"})
             try:
-                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                req = json.loads(raw or b"{}")
                 prompt = str(req.get("prompt", "")).strip()
                 if not prompt:
                     return self._send(400, {"ok": False, "error": "empty prompt"})

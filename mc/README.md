@@ -18,13 +18,17 @@ Measured Dec 3 2026 on an H100 ($0.001192/s):
 | | time | GPU cost |
 |---|---|---|
 | warm build (container already up), 3 candidates, medium | ~12–15 s (first blocks after ~1.5 s) | ~$0.02 |
-| first build after the container was idle (cold start: image + model load) | ~3–3.5 min | ~$0.20 |
+| first build after the container was idle (cold start: image + model load) | ~2.3 min | ~$0.17 |
 | idle tail after your last build (`scaledown_window`, 120 s) | 2 min | ~$0.14 |
 
 So a session of 10 builds costs roughly $0.27 + 10 × $0.02 + $0.14 ≈ **$0.60**; one isolated build ≈ $0.43.
 The container stops by itself after 120 s idle (`TEXTCRAFT_BUILD_SCALEDOWN`), so nothing runs between sessions.
-Cold starts measured 4.3 min the very first time, then 2.9 and 3.3 min once vLLM's compile cache was on the
-volume (`/vol/vllm_cache`). The server prints each request's time and cost.
+Cold starts measured 4.3 min the very first time and ~3 min with vLLM's compile cache on the volume; with the
+FlashInfer and Triton JIT caches there too (`/vol/flashinfer_cache`, `/vol/triton_cache`) a cold start took 2.3 min.
+
+**Pre-warm:** the mod asks the server to start the GPU when you join a world (`POST /warm`), so it is usually ready
+by your first `/build`. That costs one cold start (~$0.15) per world join even if you don't build, plus ~$0.07 per
+minute idle until you do; turn it off with `"prewarmOnJoin": false`, and use `/build warm` to start it by hand. The server prints each request's time and cost.
 
 The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start once the server has loaded the model at startup.
 
@@ -92,6 +96,7 @@ the build server running:
 /build small a stone well with a wooden roof
 /build large a gothic cathedral with flying buttresses and a rose window
 /build undo
+/build warm
 ```
 
 - Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).
@@ -121,6 +126,7 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 | key | default | |
 |---|---|---|
 | `serverUrl` | `http://127.0.0.1:8765` | the build server |
+| `prewarmOnJoin` | `true` | start the GPU when you join a world (`/build warm` does it by hand) |
 | `stream` | `true` | place blocks while the model writes the program (`false`: place the finished build at once) |
 | `defaultSize` | `medium` | size when the command names none |
 | `gap` | `3` | empty blocks between you and the build |

@@ -15,6 +15,9 @@ public class BuildConfig {
     /** Place blocks while the model is still writing the program (false: wait, then place the whole build,
      *  centred on its real footprint). */
     public boolean stream = true;
+    /** Start the model's GPU when you join a world, so the first /build streams almost at once. Costs a cold
+     *  start (~$0.10-0.20 on Modal) each time you join, plus idle GPU time until you build. */
+    public boolean prewarmOnJoin = true;
     /** Size used when the command names none: small (16), medium (32) or large (64 blocks max edge). */
     public String defaultSize = "medium";
     /** Empty blocks between the player and the near side of the build. */
