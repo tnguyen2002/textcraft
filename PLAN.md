@@ -68,7 +68,7 @@ The judge should see builds the way a player would: real textures, block models 
 | 1 | Prompt generation | ~50k train prompts plus 500 frozen eval prompts |
 | 2 | Cold-start SFT (critical; see below) | SFT policy that produces valid, sensible builds |
 | 3 | Judge validation (no hand-labels) | judge prompt plus measured accuracy on ~1–2k auto-generated known-winner pairs |
-| 4 | Iterative DPO (3–5 rounds) | improved policy each round |
+| 4 | DPO: one round on the SFT model | DPO policy |
 | 5 | Evaluation and export | win rates, demos, `.schem` files |
 
 ---
@@ -137,7 +137,7 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 
 ---
 
-**DPO rounds so far (Dec 3, 2026), 200 eval prompts, GLM pairwise both orders:**
+**DPO rounds run before the one-round decision (Dec 3, 2026), 200 eval prompts, GLM pairwise both orders:**
 
 | Model | Executed | Passed filters | vs SFT (win rate) | Notes |
 |---|---|---|---|---|
@@ -227,30 +227,33 @@ These also become eval metrics.
 
 ---
 
-## 8. Phase 4: iterative (on-policy) DPO
+## 8. Phase 4: DPO (one round on the SFT model)
+
+**Decision (Dec 4, 2026): DPO is a single round on top of the SFT warm start, not iterative rounds.** Candidates
+are sampled from the SFT model, judged, and turned into pairs, and the SFT model is trained once on them with
+itself as the frozen reference. Rounds 2–4 below were run before this decision and are kept as a record; they
+cost more and regressed as often as they helped (r2 and both r4 variants lost ground).
 
 ```
-for round in 1..R (R≈3–5):
-    prompts   = sample 10–20k fresh train prompts
-    for each prompt:
-        cand_A, cand_B = policy.sample(prompt, n=2, temperature=1.0–1.5, min_p=0.05–0.1)
-        execute + filter both
-        render both
-        winner = judge(A,B) and judge(B,A)   # keep only consistent, non-tie
-    pairs  = {(prompt, chosen, rejected)}
-    policy = DPO(policy, ref=policy_at_round_start, pairs)
-    evaluate on frozen eval set
+prompts = sample fresh train prompts (not used for SFT)
+for each prompt:
+    candidates = sft.sample(prompt, n=2–4, temperature=1.0, min_p=0.05)
+    execute + filter, render
+    winner = judge(A,B) and judge(B,A)   # keep only consistent, non-tie (best vs worst when n > 2)
+pairs  = {(prompt, chosen, rejected)}
+policy = DPO(sft, ref=sft, pairs)
+evaluate on the frozen validation set, then once on the locked test set
 ```
 
-**Sampling temperature 1.0–1.5 (decided: high):** the two candidates must differ substantially, or the judge's choice carries little signal and many pairs end up as ties or inconsistent verdicts. Use **min_p** truncation (0.05–0.1) instead of top_p. min_p scales the cutoff to the top token's probability, which keeps code coherent at temperatures where top_p sampling breaks syntax. In round 1, sweep temperature ∈ {1.0, 1.2, 1.5} on ~200 prompts and use the highest one that keeps execution rate ≥ ~70%. Re-check each round. Then track execution rate every round: a candidate that fails the filters (§7) simply loses its pair, and pairs where both fail are dropped. If execution rate drops, raise min_p before lowering temperature.
+**Sampling temperature 1.0–1.5 (decided: high):** the two candidates must differ substantially, or the judge's choice carries little signal and many pairs end up as ties or inconsistent verdicts. Use **min_p** truncation (0.05–0.1) instead of top_p. min_p scales the cutoff to the top token's probability, which keeps code coherent at temperatures where top_p sampling breaks syntax. Sweep temperature ∈ {1.0, 1.2, 1.5} on ~200 prompts and use the highest one that keeps execution rate ≥ ~70%. Track execution rate: a candidate that fails the filters (§7) simply loses its pair, and pairs where both fail are dropped. If execution rate drops, raise min_p before lowering temperature.
 
-**Why iterative/online:** pairs sampled from the *current* policy are far more informative than one big static offline dataset, and gains compound across rounds (cf. Iterative DPO / Self-Rewarding LM literature).
+**Why on-policy:** pairs sampled from the SFT policy itself are far more informative than an offline dataset from another model. Iterating (re-sampling from each new policy) was tried for four rounds and plateaued at r3; one round keeps the cost and the risk of validity drift down.
 
 **Upgrade once it works:** sample **n=4–8** per prompt instead of 2, and pair best vs. worst (via a pairwise tournament or the judge's absolute score). This gives much stronger signal per prompt at the same training cost.
 
 **DPO settings (starting point, TRL `DPOTrainer`):**
-- β = 0.1 (try 0.05–0.3). LR 5e-7 (full) or 5e-6 (LoRA). 1 epoch per round. Batch size 64–128.
-- Reference model = the policy at the start of the round.
+- β = 0.1 (try 0.05–0.3). LR 5e-7 (full) or 5e-6 (LoRA). 1 epoch. Batch size 64–128.
+- Reference model = the SFT model (frozen copy).
 - Add a small SFT/NLL term on the chosen response (RPO-style, α≈0.2). This helps stop DPO from pushing down the likelihood of *both* responses, which often breaks code validity.
 - Monitor: reward margin, chosen/rejected log-probs, **execution success rate** (if it drops, β is too low or LR is too high), and mean block count (size hacking).
 
@@ -277,11 +280,11 @@ Slice everything by taxonomy category and size.
 ## 10. Compute estimate (adjust once you share your hardware)
 
 Assuming 8× H100/A100-80GB:
-- **Policy (Qwen3.5-4B):** SFT takes about 1 h. Each DPO round about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
+- **Policy (Qwen3.5-4B):** SFT takes about 1 h. The DPO run about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
 - **Sampling:** 20k prompts × 2 samples with vLLM takes minutes.
-- **Judge (72B VLM, vLLM, 4 GPUs):** about 40k judgments per round (two orders) at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
+- **Judge (72B VLM, vLLM, 4 GPUs):** about 40k judgments for the DPO round (two orders) at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
 - **Rendering:** negligible if GPU-batched.
-- A full round (sample → render → judge → train → eval) fits comfortably in about half a day.
+- The DPO round (sample → render → judge → train → eval) fits comfortably in about half a day.
 
 Scaling to 14B–32B policy is straightforward once the loop is stable.
 
@@ -330,8 +333,8 @@ Keep data formats backend-neutral (chat-format SFT JSONL; `{prompt, chosen, reje
 1. **Week 1:** DSL, executor, renderer, `.schem` export. Generate ~10 example programs with a frontier LLM and render them.
 2. **Week 2:** prompt generation, frontier-LLM SFT data, judge harness, auto-generated judge-validation set (~1–2k pairs), judge tuning.
 3. **Week 3:** SFT Qwen3.5-4B and hit the Phase 2 exit criteria.
-4. **Week 4:** DPO round 1 end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
-5. **Weeks 5–6:** rounds 2–5, n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size.
+4. **Week 4:** the DPO round end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
+5. **Weeks 5–6:** n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size (each a single DPO round on the SFT model).
 
 ## 13. Biggest risks
 

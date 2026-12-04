@@ -1,13 +1,14 @@
-"""One DPO round with Halo on one Modal B200.
+"""The DPO step with Halo on one Modal B200: one round on the SFT model (PLAN.md §8).
 
-Trains the policy at --base (a checkpoint dir on the `textcraft` volume, e.g. checkpoints/sft_v1) on
-data/dpo/<round>/dpo.jsonl and writes checkpoints/<out>. The reference model is --base itself (a frozen copy;
+Trains the SFT checkpoint --base (default checkpoints/sft_v1 on the `textcraft` volume) on
+data/dpo/<round>/dpo.jsonl and writes checkpoints/<out>. DPO is a single round, so --base must be an SFT
+checkpoint, not an earlier DPO output. The reference model is --base itself (a frozen copy;
 a 4B policy + reference fit easily in 180 GB). Loss is sigmoid DPO plus a small SFT term on the chosen
 replies, which keeps both log-probs from sliding down together.
 
 Usage:
-    modal run training/modal_dpo.py --round r1 --base checkpoints/sft_v1 --out dpo_r1
-    modal run training/modal_dpo.py --round r1 --base checkpoints/sft_v1 --out dpo_r1 --max-steps 3   # smoke
+    modal run training/modal_dpo.py --round r1 --out dpo_r1
+    modal run training/modal_dpo.py --round r1 --out dpo_r1 --max-steps 3   # smoke
 """
 
 from __future__ import annotations
@@ -103,8 +104,11 @@ def train(round_: str, base: str, out: str, beta: float, lr: float, sft_weight: 
 
 
 @app.local_entrypoint()
-def main(round: str, base: str, out: str, beta: float = 0.1, lr: float = 1e-6, sft_weight: float = 0.5,
-         max_steps: int = 0) -> None:
+def main(round: str, out: str, base: str = "checkpoints/sft_v1", beta: float = 0.1, lr: float = 1e-6,
+         sft_weight: float = 0.5, max_steps: int = 0) -> None:
+    if "dpo" in Path(base).name.lower():
+        raise SystemExit(f"--base {base} looks like a DPO checkpoint: DPO is one round on the SFT model (PLAN.md §8), "
+                         "so pass an SFT checkpoint (default checkpoints/sft_v1)")
     rc = train.remote(round, base, out, beta, lr, sft_weight, max_steps)
     if rc != 0:
         raise SystemExit(rc)

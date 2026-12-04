@@ -1,7 +1,9 @@
-"""One on-policy DPO round, local half: pick prompts, then turn sampled candidate pairs into preference data.
+"""The DPO round (one, on the SFT model; PLAN.md §8), local half: pick prompts, then turn sampled candidate
+pairs into preference data.
 
-  prompts   pick --n training prompts not used for SFT or earlier rounds -> <round>/prompts.jsonl
-            (then sample on Modal: training/modal_sample.py ... --out <round>/samples.jsonl)
+  prompts   pick --n training prompts not used for SFT (or by other runs under data/dpo/) -> <round>/prompts.jsonl
+            (then sample from the SFT model on Modal: training/modal_sample.py --model checkpoints/sft_v1
+             ... --out <round>/samples.jsonl)
   pairs     execute both candidates, run the filters, render, judge the survivors pairwise in both orders,
             and write <round>/dpo.jsonl in Halo's DPO format plus <round>/stats.json
 
@@ -11,12 +13,13 @@ Pair rules (PLAN.md §8):
     goes to the pairwise judge as above (larger quality gaps give a clearer signal)
   - some valid, some failed (and no judged pair) -> best valid vs a failed one, no judge call
   - all failed -> dropped
-chosen/rejected are the raw sampled replies (the exact text the policy produced), so DPO scores on-policy
+chosen/rejected are the raw sampled replies (the exact text the SFT policy produced), so DPO scores on-policy
 tokens. --max-fail-frac caps the share of "one failed" pairs so format errors don't swamp build quality.
 
 Usage:
     uv run python -m training.dpo_round prompts data/dpo/r1 --n 4000 --exclude data/sft/sft_v1/train.jsonl
     uv run python -m training.dpo_round pairs data/dpo/r1
+    modal run training/modal_dpo.py --round r1 --out dpo_r1        # trains checkpoints/sft_v1 on the pairs
 """
 
 from __future__ import annotations
@@ -232,7 +235,7 @@ def main() -> None:
     q.add_argument("--max-fail-frac", type=float, default=0.3)
     q.add_argument("--max-len-ratio", type=float, default=0,
                    help="drop judged pairs whose chosen reply is more than this many times longer than the rejected "
-                        "(0 = off; 1.3 in round 4 cost quality)")
+                        "(0 = off; 1.3 cost quality in the old round 4)")
     args = ap.parse_args()
     {"prompts": cmd_prompts, "pairs": cmd_pairs}[args.cmd](args)
 
