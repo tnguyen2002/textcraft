@@ -175,9 +175,32 @@ public class TextcraftBuild implements ModInitializer {
                 if (o.has("backend")) backend = o.get("backend").getAsString();
                 if (o.has("message") && (loud || "modal".equals(backend)))
                     tell(pl, Text.literal("textcraft: " + o.get("message").getAsString()).formatted(Formatting.GRAY));
+                if ("modal".equals(backend)) waitReady(server, player);
             } catch (RuntimeException e) {
                 LOG.warn("warm-up reply: {}", e.toString());
             }
+        }));
+    }
+
+    /** Wait (off the server thread) until the GPU is up, then say so in chat. */
+    private static void waitReady(MinecraftServer server, UUID player) {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url("/warm"))).timeout(Duration.ofMinutes(8))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{\"wait\": true}")).build();
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).whenComplete((resp, err) -> server.execute(() -> {
+            ServerPlayerEntity pl = server.getPlayerManager().getPlayer(player);
+            if (err != null || resp.statusCode() != 200) {
+                LOG.warn("waiting for the GPU failed: {}", err != null ? err.toString() : resp.body());
+                return;
+            }
+            double secs = 0;
+            try {
+                secs = JsonParser.parseString(resp.body()).getAsJsonObject().get("seconds").getAsDouble();
+            } catch (RuntimeException ignored) {
+            }
+            String idle = gpuOn ? "" : " It stops after 2 min without a build.";
+            tell(pl, Text.literal(secs < 5 ? "textcraft: GPU is running: /build starts right away." + idle
+                    : "textcraft: GPU ready (took " + Math.round(secs) + "s): /build starts right away." + idle)
+                    .formatted(Formatting.GREEN));
         }));
     }
 
@@ -202,6 +225,7 @@ public class TextcraftBuild implements ModInitializer {
                     return;
                 }
                 gpuOn = o.get("on").getAsBoolean();
+                if (gpuOn && "modal".equals(backend.isEmpty() ? "modal" : backend)) waitReady(server, player);
                 tell(pl, Text.literal("textcraft: " + o.get("message").getAsString()
                         + (gpuOn ? ". It also turns off when you close the world, or after 30 min without a build." : ""))
                         .formatted(gpuOn ? Formatting.YELLOW : Formatting.GRAY));
@@ -305,6 +329,8 @@ public class TextcraftBuild implements ModInitializer {
                 r.job.setOpen(true);
                 jobs.add(r.job);
             }
+            case "ready" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("textcraft: GPU ready after "
+                    + Math.round(ev.get("seconds").getAsDouble()) + "s, building…").formatted(Formatting.GREEN));
             case "blocks" -> applyDiff(r, ev);
             case "final" -> {
                 if (!ev.get("ok").getAsBoolean()) {

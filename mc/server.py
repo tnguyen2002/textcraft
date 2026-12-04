@@ -6,6 +6,7 @@ POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large"}
      Coordinates follow dsl/spec.md: +x east, +z south, +y up, y = 0 is the first layer above the ground.
 POST /build/stream (same body) -> newline-delimited JSON events, sent while the model writes the program:
   {"type": "start", "size": ..., "max_edge": ..., "backend": ...}
+  {"type": "ready", "seconds": ...}   only after a wait (cold start): the model has started writing
   {"type": "blocks", "set": [[x, y, z, "blockstate"], ...], "remove": [[x, y, z], ...], "tokens": n}
      diffs against everything sent so far: each finished top-level statement of the program-so-far is
      executed in the sandbox and the change in the build is sent
@@ -13,7 +14,8 @@ POST /build/stream (same body) -> newline-delimited JSON events, sent while the 
      the last diff, to the chosen candidate (usually the streamed one), or {"type": "final", "ok": false, ...}
 POST /gpu {"on": true|false} -> keep one GPU container running until turned off (or until --gpu-max-idle
   minutes pass without a build), or let it scale to zero again
-POST /warm -> starts the model's GPU container in the background (the mod calls it when you join a world)
+POST /warm {"wait": false} -> starts the model's GPU container in the background (the mod calls it when you join
+  a world); with "wait": true it returns once the GPU is ready
 GET /health -> {"ok": true, "backend": ...}
 
 Each request formats the prompt exactly like training (programs.generate.user_message, thinking off, no
@@ -78,10 +80,13 @@ class ModalBackend:
             return "GPU kept on (~$4.29/hour on an H100) until /build gpu off"
         return "GPU off; it stops after 2 min idle"
 
-    def warm(self) -> str:
-        """Start the GPU container in the background (no-op if one is up); returns at once."""
+    def warm(self, wait: bool = False) -> str:
+        """Start the GPU container (no-op if one is up): in the background, or with wait=True, return once it is ready."""
+        if wait:
+            self.builder.warm.remote()
+            return "GPU ready"
         self.builder.warm.spawn()
-        return "starting the GPU (ready in ~1-3 min; it stops after 2 min idle)"
+        return "starting the GPU (ready in ~2-3 min; it stops after 2 min idle)"
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None):
         """Yield {"texts", "stream_index", "done"}; candidate 0 is the one shown live."""
@@ -115,7 +120,7 @@ class MLXBackend:
         return {"texts": resp.texts, "tokens": [len(self.tokenizer.encode(t)) for t in resp.texts],
                 "gen_seconds": time.time() - t0, "cold_start": False, "load_seconds": 0.0, "cost_usd": 0.0}
 
-    def warm(self) -> str:
+    def warm(self, wait: bool = False) -> str:
         return "local model is already loaded"
 
     def keep_on(self, on: bool) -> str:
@@ -312,9 +317,14 @@ class Builder:
             ran, _ = evaluate([text], rec["max_edge"])
             return bool(ran and ran[0][1])
 
+        announced = False
         for _ in range(self.tries):
             shown, last_exec, last_note, r = "", 0.0, 0.0, None
             for r in self.backend.stream(messages, self.n, self.temp, self.min_p, self.max_tokens, accept=accept):
+                if not announced:  # the model is generating: after a cold start, say the GPU is up
+                    announced = True
+                    if time.time() - t0 > 5:
+                        yield {"type": "ready", "seconds": round(time.time() - t0, 1)}
                 if r["done"]:
                     break
                 idx = r["stream_index"]
@@ -398,9 +408,12 @@ def make_handler(builder: Builder):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))  # always drain (keep-alive)
             if path == "/warm":
                 try:
-                    msg = builder.backend.warm()
-                    print(f"[warm] {msg}", flush=True)
-                    return self._send(200, {"ok": True, "backend": builder.backend.name, "message": msg})
+                    t0 = time.time()
+                    msg = builder.backend.warm(wait=bool(json.loads(raw or b"{}").get("wait")))
+                    secs = round(time.time() - t0, 1)
+                    print(f"[warm] {msg} ({secs}s)", flush=True)
+                    return self._send(200, {"ok": True, "backend": builder.backend.name, "message": msg,
+                                            "seconds": secs})
                 except Exception as e:
                     traceback.print_exc()
                     return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
