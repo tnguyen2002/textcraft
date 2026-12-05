@@ -11,7 +11,7 @@ Text → Minecraft build model, post-trained with VLM-judged preferences (2 cand
 
 ## Minecraft: `/build` in-game
 
-Type `/build <description>` in Minecraft Java 1.20.1 (Fabric) and the DPO round-3 model generates the build and places it in front of you. Quick start (full steps, costs and config in [mc/README.md](mc/README.md)):
+Type `/build <description>` in Minecraft Java 1.20.1 (Fabric) and the DPO round-3 model generates the build and places it in front of you. Quick start (step-by-step install from scratch in [mc/INSTALL.md](mc/INSTALL.md); costs and config in [mc/README.md](mc/README.md)):
 
 ```bash
 uv run modal deploy mc/modal_app.py      # once: vLLM on a Modal H100, scales to zero after 120 s idle

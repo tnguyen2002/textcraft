@@ -39,9 +39,11 @@ The MLX backend runs on your Mac and costs nothing: a small build (3 candidates)
 
 ## Setup
 
+New to Minecraft mods? [INSTALL.md](INSTALL.md) walks through everything from buying the game to the first `/build`.
+
 ### 1. Build server
 
-From the repo root (needs the Modal CLI logged in to the `tnguyen2002` profile, which `uv sync` installs):
+From the repo root (needs the Modal CLI, which `uv sync` installs, logged in to the account with the `textcraft` volume; pick a profile with `MODAL_PROFILE=<profile>`):
 
 ```bash
 uv run modal deploy mc/modal_app.py      # once, and again after editing mc/modal_app.py; costs nothing until used
