@@ -53,6 +53,7 @@ On headless Linux, the renderer's `gl`/`canvas` packages also need system librar
 | `dsl/spec.md` | model-facing DSL reference (World, Blocks, Functions, Example), used in generation prompts |
 | `dsl/api.py` | voxel grid + DSL functions (fill, walls, place, line, cylinder, sphere, dome, roof_gable, clear) and auto block states |
 | `dsl/sandbox.py`, `dsl/worker.py`, `dsl/executor.py` | AST whitelist + restricted builtins; subprocess per program with time/CPU limits; `execute()` / `execute_many()` |
+| `dsl/mcbench.py` | alternative two-function API (`safeSetBlock`, `safeFill`, as in MC-Bench) on the same grid: `execute(src, api="mcbench")`; used by `/build mcbench` |
 | `dsl/blocks.py`, `dsl/blocks_1_20_1.json` | block-state validation (table exported by `render/viewer/export-blocks.js`) |
 | `tests/test_dsl.py` | DSL / sandbox / executor tests (`uv run pytest`) |
 | `render/test_builds.py` | hand-made test builds; defines the build JSON format (`palette` + `[x, y, z, i]` blocks) |

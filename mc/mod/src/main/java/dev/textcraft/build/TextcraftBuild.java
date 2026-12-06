@@ -71,6 +71,7 @@ public class TextcraftBuild implements ModInitializer {
     private static final class Request {
         final UUID id;
         final String prompt, size;
+        final String model; // "" for the server's default (the trained model), "teacher" or "mcbench"
         final ServerWorld world;
         final BlockPos pos;
         final Direction facing;
@@ -87,10 +88,11 @@ public class TextcraftBuild implements ModInitializer {
         int[] box; // cleared region so far: minX, maxX, minY, maxY, minZ, maxZ (world coordinates)
         int unknown;
 
-        Request(UUID id, String prompt, String size, ServerWorld world, BlockPos pos, Direction facing) {
+        Request(UUID id, String prompt, String size, String model, ServerWorld world, BlockPos pos, Direction facing) {
             this.id = id;
             this.prompt = prompt;
             this.size = size;
+            this.model = model;
             this.world = world;
             this.pos = pos;
             this.facing = facing;
@@ -127,12 +129,24 @@ public class TextcraftBuild implements ModInitializer {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
         }));
-        for (String size : new String[]{"small", "medium", "large"}) {
-            root.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
-                    .executes(c -> request(c, size))));
+        // /build [improve] [teacher|mcbench] [small|medium|large] <description>
+        //   improve: an LLM first rewrites the description into a more detailed one
+        //   no model word: the server's trained model; teacher: Claude with the DSL; mcbench: Claude with
+        //   only MC-Bench's two functions (setblock and fill)
+        for (boolean improve : new boolean[]{true, false}) {
+            var top = improve ? CommandManager.literal("improve") : root;
+            for (String model : new String[]{"teacher", "mcbench", ""}) {
+                var node = model.isEmpty() ? top : CommandManager.literal(model);
+                for (String size : new String[]{"small", "medium", "large"}) {
+                    node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
+                            .executes(c -> request(c, size, model, improve))));
+                }
+                node.then(CommandManager.argument("description", StringArgumentType.greedyString())
+                        .executes(c -> request(c, config.defaultSize, model, improve)));
+                if (!model.isEmpty()) top.then(node);
+            }
+            if (improve) root.then(top);
         }
-        root.then(CommandManager.argument("description", StringArgumentType.greedyString())
-                .executes(c -> request(c, config.defaultSize)));
         d.register(root);
     }
 
@@ -255,7 +269,7 @@ public class TextcraftBuild implements ModInitializer {
         return config.serverUrl.replaceAll("/+$", "") + path;
     }
 
-    private static int request(CommandContext<ServerCommandSource> c, String size) throws CommandSyntaxException {
+    private static int request(CommandContext<ServerCommandSource> c, String size, String model, boolean improve) throws CommandSyntaxException {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
@@ -263,14 +277,17 @@ public class TextcraftBuild implements ModInitializer {
             src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
-        Request r = new Request(player.getUuid(), prompt, size, src.getWorld(), player.getBlockPos(), player.getHorizontalFacing());
+        Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(), player.getHorizontalFacing());
         pending.put(r.id, r);
-        src.sendFeedback(() -> Text.literal("Generating a " + size + " build: ").formatted(Formatting.GRAY)
+        src.sendFeedback(() -> Text.literal("Generating a " + size + " build" + (model.isEmpty() ? "" : " with the " + model + " model")
+                        + (improve ? ", improving the prompt first" : "") + ": ").formatted(Formatting.GRAY)
                 .append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
 
         JsonObject body = new JsonObject();
         body.addProperty("prompt", prompt);
         body.addProperty("size", size);
+        if (!model.isEmpty()) body.addProperty("model", model);
+        if (improve) body.addProperty("improve", true);
         MinecraftServer server = src.getServer();
         if (config.stream) startStream(server, r, body);
         else startPlain(server, r, body);
@@ -317,7 +334,7 @@ public class TextcraftBuild implements ModInitializer {
         String type = ev.get("type").getAsString();
         switch (type) {
             case "start" -> {
-                if (ev.has("backend")) backend = ev.get("backend").getAsString();
+                if (ev.has("backend") && r.model.isEmpty()) backend = ev.get("backend").getAsString();
                 int maxEdge = ev.get("max_edge").getAsInt();
                 // anchor: the grid centre lands centred in front of the player, gap + half the size limit away
                 int[] c = rotXZ(r.rot, GRID_CENTRE, GRID_CENTRE);
@@ -331,6 +348,8 @@ public class TextcraftBuild implements ModInitializer {
             }
             case "ready" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("textcraft: GPU ready after "
                     + Math.round(ev.get("seconds").getAsDouble()) + "s, building…").formatted(Formatting.GREEN));
+            case "prompt" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Improved prompt: ")
+                    .formatted(Formatting.GRAY).append(Text.literal(ev.get("prompt").getAsString()).formatted(Formatting.WHITE)));
             case "blocks" -> applyDiff(r, ev);
             case "final" -> {
                 if (!ev.get("ok").getAsBoolean()) {
@@ -432,7 +451,8 @@ public class TextcraftBuild implements ModInitializer {
         }
         if (info.has("seconds")) msg.append(", generated in ").append(Math.round(info.get("seconds").getAsDouble())).append("s");
         if (info.has("cost_usd") && info.get("cost_usd").getAsDouble() > 0)
-            msg.append(String.format(Locale.ROOT, ", ~$%.3f GPU", info.get("cost_usd").getAsDouble()));
+            msg.append(String.format(Locale.ROOT, ", ~$%.3f %s", info.get("cost_usd").getAsDouble(),
+                    info.has("backend") && "claude".equals(info.get("backend").getAsString()) ? "API" : "GPU"));
         msg.append(". /build undo removes it.");
         if (info.has("passed_filters") && !info.get("passed_filters").getAsBoolean())
             msg.append(" (No candidate passed the quality checks; this is the best that ran.)");
@@ -478,6 +498,8 @@ public class TextcraftBuild implements ModInitializer {
     }
 
     private static void placeWhole(ServerPlayerEntity player, Request r, JsonObject resp) {
+        if (resp.has("improved_prompt")) tell(player, Text.literal("Improved prompt: ").formatted(Formatting.GRAY)
+                .append(Text.literal(resp.get("improved_prompt").getAsString()).formatted(Formatting.WHITE)));
         if (!resp.has("ok") || !resp.get("ok").getAsBoolean()) {
             String err = resp.has("error") ? resp.get("error").getAsString() : "unknown error";
             tell(player, Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
@@ -615,7 +637,7 @@ public class TextcraftBuild implements ModInitializer {
             String hint;
             if (!r.desired.isEmpty()) hint = ", " + r.desired.size() + " blocks so far";
             else if (secs >= 60) hint = "";
-            else if ("modal".equals(backend) || backend.isEmpty() && config.stream)
+            else if (r.model.isEmpty() && ("modal".equals(backend) || backend.isEmpty() && config.stream))
                 hint = " (the first build after a pause also starts the GPU, ~4 min)";
             else hint = " (large builds take a few minutes)";
             tell(server.getPlayerManager().getPlayer(r.id),

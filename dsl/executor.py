@@ -1,7 +1,8 @@
 """Run DSL programs safely: one subprocess per program, wall-clock limit, resource limits.
 
     from dsl import execute, execute_many
-    r = execute(source)            # {"ok": bool, "error": {...} | None, "build": {...} | None, "stats": {...}}
+    r = execute(source)            # api="mcbench" runs it with safeSetBlock / safeFill only (dsl/mcbench.py)
+                                   # {"ok": bool, "error": {...} | None, "build": {...} | None, "stats": {...}}
     rs = execute_many(sources)     # parallel, order preserved
 """
 
@@ -21,9 +22,10 @@ def _fail(kind: str, msg: str) -> dict:
     return {"ok": False, "error": {"type": kind, "message": msg, "line": None}, "build": None, "stats": {}}
 
 
-def execute(source: str, size: int = 64, seed: int = 0, time_limit: float = 2.0, max_mem_mb: int = 2048) -> dict:
+def execute(source: str, size: int = 64, seed: int = 0, time_limit: float = 2.0, max_mem_mb: int = 2048,
+            api: str = "dsl") -> dict:
     req = json.dumps({"source": source, "size": size, "seed": seed, "time_limit": time_limit,
-                      "max_mem_mb": max_mem_mb})
+                      "max_mem_mb": max_mem_mb, "api": api})
     try:
         p = subprocess.run(
             [sys.executable, "-E", "-s", "-m", "dsl.worker"],

@@ -100,6 +100,11 @@ the build server running:
 /build a cozy medieval cottage with a thatched roof and a small garden
 /build small a stone well with a wooden roof
 /build large a gothic cathedral with flying buttresses and a rose window
+/build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the trained model
+/build teacher large a gothic cathedral
+/build mcbench a stone well with a wooden roof        # Claude with only MC-Bench's two functions (setblock, fill)
+/build improve a stone well                            # an LLM first rewrites the prompt with more detail
+/build improve teacher large a gothic cathedral        # order: [improve] [teacher|mcbench] [size] description
 /build undo
 /build warm
 /build gpu on      # no cold starts until /build gpu off (~$4.29/hour)
@@ -107,12 +112,30 @@ the build server running:
 ```
 
 - Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).
+- Model: put `teacher` first (before the size, if any) to have Claude Opus 5.5 write the build through the
+  Anthropic API; without it the trained model on the server's backend writes it. The teacher needs
+  `ANTHROPIC_API_KEY` in the server's environment or in the repo's `.env`, uses no GPU, writes one candidate
+  per try, and streams like the trained model after a few seconds of thinking. A small build measured 12 s and
+  ~$0.04 (Dec 6 2026). Change the model or its thinking effort with the server's `--teacher-model` and
+  `--teacher-effort`. Over HTTP it is `"model": "teacher"` in the `/build` or `/build/stream` body.
 - **Blocks stream in while the model writes the program**: each time it finishes a top-level statement, the
   server runs the program so far in the sandbox and sends the change, so you watch the build go up (the
   floor first, then walls, roof, details). Parts can change or vanish mid-way when the program carves out or
   replaces earlier blocks, as it often does. The model writes 3 candidates in parallel and you watch the
   first; if it fails the quality filters and another passes, the build switches to that one at the end.
   Set `"stream": false` in the config to wait and place the finished build in one go instead.
+- `mcbench` (in the model position) is for comparing output formats: the same Claude model as `teacher`,
+  but its program may call only `safeSetBlock` and `safeFill`, the two helpers of MC-Bench's orchestrator
+  (wrappers over `/setblock` and `/fill`, with their modes: keep, outline, hollow, replace with a filter).
+  It has no walls, line, cylinder, sphere, dome or roof helper and must write those with loops. The grid,
+  block list, sandbox, filters and automatic block states are the same as for the DSL (`dsl/mcbench.py`;
+  the prompt is the teacher's with the two-function reference). It is not MC-Bench's own prompt, which is
+  not in their public repos. A small build measured 25 s and ~$0.07 with `improve` (Dec 6 2026).
+- `improve` (first word) sends the description to Claude (the `--teacher-model`, low effort) to be rewritten
+  as a more detailed request: same subject, with concrete form, Minecraft materials and features, scaled to
+  the size limit, at most ~90 words. The rewritten prompt is shown in chat and used for the build, with any
+  model. It adds a few seconds and ~$0.01, and needs `ANTHROPIC_API_KEY` like the teacher. Over HTTP it is
+  `"improve": true`.
 - Chat shows progress while the model works (and during the cold start).
 - The build's lowest layer is at your feet level, centred in front of you, 3 blocks away, with its front
   (the DSL's south side, where the model usually puts the door) turned toward you. Stand on flat ground

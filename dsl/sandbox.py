@@ -125,16 +125,27 @@ class _Random:
         return self.random()
 
 
-def namespace(grid: Grid, seed: int = 0) -> dict:
+APIS = ("dsl", "mcbench")
+
+
+def namespace(grid: Grid, seed: int = 0, api: str = "dsl") -> dict:
+    """The names a program sees. api="mcbench" swaps the DSL functions for safeSetBlock / safeFill."""
+    if api not in APIS:
+        raise ValueError(f"unknown api {api!r} (valid: {', '.join(APIS)})")
     ns = {"__builtins__": dict(_SAFE_BUILTINS)}
     ns["__builtins__"]["print"] = lambda *a, **k: None
     rnd = _Random(seed)
     ns.update(
         math=_MATH, random=rnd, SIZE=grid.size,
         choice=rnd.choice, randint=rnd.randint, uniform=rnd.uniform,  # common bare uses
-        place=grid.place, fill=grid.fill, walls=grid.walls, clear=grid.clear, line=grid.line,
-        cylinder=grid.cylinder, sphere=grid.sphere, dome=grid.dome, roof_gable=grid.roof_gable,
     )
+    if api == "mcbench":
+        from .mcbench import bind
+
+        ns.update(bind(grid))
+    else:
+        ns.update(place=grid.place, fill=grid.fill, walls=grid.walls, clear=grid.clear, line=grid.line,
+                  cylinder=grid.cylinder, sphere=grid.sphere, dome=grid.dome, roof_gable=grid.roof_gable)
     return ns
 
 
@@ -146,7 +157,7 @@ def _user_line(tb) -> int | None:
     return line
 
 
-def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20_000_000) -> dict:
+def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20_000_000, api: str = "dsl") -> dict:
     """Execute a program in-process. Returns {"ok", "error", "build", "stats"}."""
     t0 = time.perf_counter()
     grid = Grid(size=size, max_writes=max_writes)
@@ -154,7 +165,7 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         tree = check_ast(source)
         code = compile(tree, "<program>", "exec")
         try:
-            exec(code, namespace(grid, seed))
+            exec(code, namespace(grid, seed, api))
         except (DSLError, B.BlockError) as e:
             raise ProgramError("DSLError", str(e), _user_line(e.__traceback__)) from None
         except RecursionError as e:

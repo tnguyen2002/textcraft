@@ -291,3 +291,24 @@ def test_execute_many_preserves_order():
     rs = execute_many(srcs, workers=4)
     assert [r["stats"].get("blocks") for r in rs[:6]] == [1, 2, 3, 4, 5, 6]
     assert rs[6]["error"]["type"] == "Forbidden"
+
+
+def test_mcbench_api_has_only_setblock_and_fill():
+    r = execute("""
+safeFill(0, 0, 0, 4, 4, 4, "stone")
+safeFill(0, 0, 0, 4, 4, 4, "glass", {"mode": "hollow"})                      # shell of glass, inside cleared
+safeFill(1, 1, 1, 3, 1, 3, "oak_planks", {"mode": "keep"})                   # fills the cleared layer
+safeFill(0, 0, 0, 4, 4, 4, "bricks", {"mode": "replace", "replaceFilter": "oak_planks"})
+safeFill(0, 0, 0, 4, 0, 4, "minecraft:cobblestone", {"mode": "outline"})     # edge ring of the bottom face
+safeSetBlock(2, 1, 2, "oak_stairs", {"blockStates": {"facing": "east"}, "mode": "keep"})   # occupied: kept
+safeSetBlock(2, 2, 2, "oak_stairs", {"blockStates": {"facing": "east"}})
+""", api="mcbench")
+    assert r["ok"], r["error"]
+    at = {(x, y, z): r["build"]["palette"][i] for x, y, z, i in r["build"]["blocks"]}
+    assert at[(2, 1, 2)] == "bricks" and at[(2, 2, 2)] == "oak_stairs[facing=east]" and (2, 3, 2) not in at
+    assert at[(0, 0, 0)] == "cobblestone" and at[(2, 0, 2)] == "cobblestone" and at[(4, 4, 4)] == "glass"
+    assert len(at) == 125 - 27 + 9 + 1
+    for src in ("fill(0, 0, 0, 1, 1, 1, 'stone')", "roof_gable(0, 0, 4, 4, 3, 'oak_stairs')"):
+        assert execute(src, api="mcbench")["error"]["type"] == "NameError"
+    assert execute("safeFill(0, 0, 0, 1, 1, 1, 'stone')")["error"]["type"] == "NameError"   # not in the DSL
+    assert execute("safeFill(0,0,0,1,1,1,'stone',{'mode':'solid'})", api="mcbench")["error"]["type"] == "DSLError"
