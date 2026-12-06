@@ -108,7 +108,13 @@ your last build. See the cost table in [README.md](README.md#what-a-build-costs-
    ```
 
 2. The model checkpoint must be on that account's `textcraft` volume at `checkpoints/dpo_r3` (it is there if you
-   trained on this account; otherwise copy it over with `modal volume put`).
+   trained on this account). Otherwise download it from Hugging Face and copy it to the volume:
+
+   ```bash
+   uv run hf download tnguyen2002/textcraft-qwen3.5-4b --local-dir ~/textcraft-models/dpo_r3
+   uv run modal volume create textcraft --version 2
+   uv run modal volume put textcraft ~/textcraft-models/dpo_r3 checkpoints/dpo_r3
+   ```
 3. Deploy the GPU app (once, and again after editing `mc/modal_app.py`; deploying costs nothing):
 
    ```bash
@@ -125,14 +131,11 @@ your last build. See the cost table in [README.md](README.md#what-a-build-costs-
 
 ### Option B: MLX on an Apple Silicon Mac (free, slower)
 
-A small build takes about a minute. Download and convert the checkpoint once (~9 GB), then start the server:
+A small build takes about a minute, and no Modal account is needed. Download the MLX model from
+[Hugging Face](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) once (~8.4 GB), then start the server:
 
 ```bash
-mkdir -p ~/textcraft-models/dpo_r3
-for f in model.safetensors config.json generation_config.json chat_template.jinja processor_config.json tokenizer.json tokenizer_config.json; do
-  uv run modal volume get textcraft checkpoints/dpo_r3/checkpoint-58/$f ~/textcraft-models/dpo_r3/$f
-done
-uv run python -m mlx_lm convert --hf-path ~/textcraft-models/dpo_r3 --mlx-path ~/textcraft-models/dpo_r3-mlx
+uv run hf download tnguyen2002/textcraft-qwen3.5-4b-mlx --local-dir ~/textcraft-models/dpo_r3-mlx
 ```
 
 ```bash

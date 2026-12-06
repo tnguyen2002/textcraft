@@ -59,18 +59,16 @@ curl -s -X POST localhost:8765/build -H 'Content-Type: application/json' -d '{"p
 Options: `--n 3` candidates per batch (sampled in parallel; the first that passes the quality filters wins),
 `--tries 2` batches before giving up, `--port`, `--host 0.0.0.0` to let other machines on your network use it.
 
-**Local MLX backend (free, no Modal):**
+**Local MLX backend (free, no Modal):** download the MLX model from Hugging Face (~8.4 GB) and point the server at it:
 
 ```bash
-mkdir -p ~/textcraft-models/dpo_r3      # ~9 GB; fetch file by file: getting the folder to a new path wrote every file over one path
-for f in model.safetensors config.json generation_config.json chat_template.jinja processor_config.json tokenizer.json tokenizer_config.json; do
-  uv run modal volume get textcraft checkpoints/dpo_r3/checkpoint-58/$f ~/textcraft-models/dpo_r3/$f
-done
-uv run python -m mlx_lm convert --hf-path ~/textcraft-models/dpo_r3 --mlx-path ~/textcraft-models/dpo_r3-mlx
+uv run hf download tnguyen2002/textcraft-qwen3.5-4b-mlx --local-dir ~/textcraft-models/dpo_r3-mlx
 uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
 ```
 
-Add `-q --q-bits 8` to the convert command for a ~2× smaller, faster model (not evaluated for quality).
+The full bf16 model is [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b). To make a
+quantized MLX copy (~2× smaller and faster, not evaluated for quality), download it and run
+`uv run python -m mlx_lm convert --hf-path <download dir> --mlx-path <out dir> -q --q-bits 8`.
 
 ### 2. Minecraft + Fabric + the mod
 

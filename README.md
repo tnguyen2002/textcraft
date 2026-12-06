@@ -2,6 +2,8 @@
 
 Text → Minecraft build model, post-trained with VLM-judged preferences (2 candidates per prompt → judge picks the better one from 5 rendered views each → DPO). The full design is in [PLAN.md](PLAN.md).
 
+**Model weights (Hugging Face):** [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b) (bf16, for vLLM/transformers) and [tnguyen2002/textcraft-qwen3.5-4b-mlx](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) (MLX, for Apple Silicon). Both are DPO round 3 on Qwen3.5-4B.
+
 ## Status
 
 - **Prompts:** done. 53,004 train and 500 eval prompts in `data/prompts/` (see `stats.json`).
