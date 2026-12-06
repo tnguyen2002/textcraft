@@ -55,6 +55,18 @@ class ParseStateTest {
         assertTrue(bad.isEmpty(), bad.size() + " problems, e.g. " + bad.stream().limit(5).toList());
     }
 
+    @Test
+    void redstonePartsAreRecognised() {
+        for (String s : List.of("redstone_wire", "lever[face=floor,powered=true]", "redstone_torch", "redstone_block",
+                "repeater[facing=north,delay=2]", "comparator", "observer[facing=up]", "piston[facing=up]",
+                "sticky_piston", "redstone_lamp", "dispenser", "dropper", "hopper", "oak_door", "iron_trapdoor")) {
+            assertTrue(PlaceJob.isRedstone(TextcraftBuild.parseState(s)), s);
+        }
+        for (String s : List.of("stone", "oak_planks", "tnt", "sand", "water", "torch", "glass_pane")) {
+            assertFalse(PlaceJob.isRedstone(TextcraftBuild.parseState(s)), s);
+        }
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static String nameOf(BlockState st, net.minecraft.state.property.Property prop) {
         return prop.name(st.get(prop));

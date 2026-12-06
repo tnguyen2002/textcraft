@@ -24,6 +24,9 @@ public class BuildConfig {
     public int gap = 3;
     /** Clear existing blocks (terrain, trees) inside the build's bounding box, so rooms are not full of dirt. */
     public boolean clearArea = true;
+    /** After a build is placed, connect its redstone dust and power its circuits (false: leave redstone inert,
+     *  exactly as placed). */
+    public boolean redstoneUpdates = true;
     /** Block changes per server tick; lower it if big builds lag the server. */
     public int blocksPerTick = 4000;
     /** Seconds to wait for the server in non-streaming mode. A cold start on Modal takes about 4 minutes. */

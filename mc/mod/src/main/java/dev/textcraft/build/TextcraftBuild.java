@@ -635,7 +635,9 @@ public class TextcraftBuild implements ModInitializer {
                     Deque<PlaceJob> h = history.computeIfAbsent(job.player, k -> new ArrayDeque<>());
                     h.addFirst(job);
                     while (h.size() > Math.max(1, config.undoDepth)) h.pollLast();
-                    tell(pl, Text.literal("Build finished.").formatted(Formatting.GREEN));
+                    int redstone = config.redstoneUpdates ? job.settle() : 0;
+                    tell(pl, Text.literal(redstone > 0 ? "Build finished; its redstone is live."
+                            : "Build finished.").formatted(Formatting.GREEN));
                 }
             }
         }

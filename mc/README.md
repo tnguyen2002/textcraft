@@ -120,6 +120,10 @@ the build server running:
 - Existing blocks inside the build's bounding box (terrain, trees) are cleared first so rooms are empty
   (while streaming, as the footprint grows). A streamed build is positioned by the size limit, since its
   final footprint is unknown when the first blocks arrive, so it can sit a little off-centre.
+- Redstone: blocks are placed without block updates (so unsupported decorations stay put), then, once the
+  build is finished, its redstone parts each get one update: dust connects, levers and torches power it, lamps
+  light and powered pistons extend. Blocks that a piston pushes to a new position are not taken back by
+  `/build undo`. TNT is never lit by this step, though a circuit that reaches it will light it.
 - `/build undo` restores what was there before (including chest contents), for your last 5 builds;
   during generation or placement it stops and takes back what was placed so far.
 
@@ -138,6 +142,7 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 | `defaultSize` | `medium` | size when the command names none |
 | `gap` | `3` | empty blocks between you and the build |
 | `clearArea` | `true` | clear existing blocks in the build's bounding box |
+| `redstoneUpdates` | `true` | after a build is placed, connect its redstone dust and power its circuits (`false`: leave redstone exactly as placed, inert) |
 | `blocksPerTick` | `4000` | lower it if large builds make the game stutter |
 | `timeoutSeconds` | `420` | how long to wait for the server when `stream` is false (cold starts take ~3–4 min) |
 | `undoDepth` | `5` | builds per player that `/build undo` can take back |

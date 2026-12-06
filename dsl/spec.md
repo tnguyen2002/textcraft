@@ -15,6 +15,7 @@ Minecraft Java 1.20.1 block IDs without the `minecraft:` prefix, optionally with
 - Unspecified states take vanilla defaults. Set `facing`/`half` on stairs, `type` on slabs, `axis` on logs/pillars.
 - Stair `facing` is the direction you walk to go **up** the stair (its tall back side).
 - Automatic: glass panes, iron bars, fences and walls connect to their neighbours. Doors and tall plants (`tall_grass`, `sunflower`, `rose_bush`, ...) get their upper half placed automatically. Place them once at the bottom position.
+- Redstone works in the game: dust connects to its neighbours and circuits are powered once the build is placed. Dust (`redstone_wire`), repeaters and comparators need a solid block beneath them. Power sources: `lever[face=floor,powered=true]` (`face` is `floor`, `wall` or `ceiling`), `redstone_torch`, `redstone_block`, buttons, pressure plates. `repeater[facing=north,delay=2]` and `comparator` take their input from the `facing` side and output on the opposite side; `observer[facing=...]` watches the block on its `facing` side. Powered parts: `redstone_lamp`, `piston[facing=up]` / `sticky_piston` (`facing` is the direction the head pushes; place them retracted and leave the space in front free or movable), `dispenser`, `dropper`, `hopper`, doors and trapdoors.
 - `"air"` removes blocks.
 
 ## Functions

@@ -1,6 +1,17 @@
 package dev.textcraft.build;
 
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.DispenserBlock;
+import net.minecraft.block.DoorBlock;
+import net.minecraft.block.FenceGateBlock;
+import net.minecraft.block.HopperBlock;
+import net.minecraft.block.NoteBlock;
+import net.minecraft.block.PistonBlock;
+import net.minecraft.block.PoweredRailBlock;
+import net.minecraft.block.RedstoneLampBlock;
+import net.minecraft.block.RedstoneWireBlock;
+import net.minecraft.block.TrapdoorBlock;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.server.world.ServerWorld;
@@ -87,6 +98,39 @@ public class PlaceJob {
             }
         }
         return used;
+    }
+
+    /** Blocks that make or react to redstone power. TNT is left out so a decorative stack is never lit here. */
+    static boolean isRedstone(BlockState s) {
+        Block b = s.getBlock();
+        return s.emitsRedstonePower() || b instanceof PistonBlock || b instanceof RedstoneLampBlock
+                || b instanceof DispenserBlock || b instanceof HopperBlock || b instanceof NoteBlock
+                || b instanceof DoorBlock || b instanceof TrapdoorBlock || b instanceof FenceGateBlock
+                || b instanceof PoweredRailBlock;
+    }
+
+    /**
+     * Blocks are placed without neighbour updates, which leaves redstone inert: dust stays unconnected and
+     * nothing checks whether it is powered. Once the whole build is placed, connect the dust and give each
+     * redstone part one update, as if a block next to it had just changed, so levers light lamps and powered
+     * pistons extend. Returns how many power sources and dust blocks the build has (0: no circuit to speak of).
+     */
+    public int settle() {
+        List<BlockPos> parts = new ArrayList<>();
+        for (BlockPos pos : seen) {
+            if (isRedstone(world.getBlockState(pos))) parts.add(pos);
+        }
+        for (BlockPos pos : parts) { // first all the dust shapes, so power then flows along finished lines
+            BlockState s = world.getBlockState(pos);
+            if (!(s.getBlock() instanceof RedstoneWireBlock)) continue;
+            BlockState shaped = Block.postProcessState(s, world, pos);
+            if (shaped != s) world.setBlockState(pos, shaped, FLAGS);
+        }
+        for (BlockPos pos : parts) {
+            BlockState s = world.getBlockState(pos); // an earlier update may have changed or removed it
+            if (isRedstone(s)) world.updateNeighbor(pos, s.getBlock(), pos);
+        }
+        return (int) parts.stream().filter(p -> world.getBlockState(p).emitsRedstonePower()).count();
     }
 
     /** A job that puts back everything this job has changed so far (newest first). */
