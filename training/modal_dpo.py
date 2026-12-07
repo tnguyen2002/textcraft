@@ -59,9 +59,10 @@ def train(round_: str, base: str, out: str, beta: float, lr: float, sft_weight: 
 
     import whitehalo as wh
 
-    for d in ("hf/datasets", "tmp", "checkpoints"):
+    for d in ("hf/datasets", "tmp", "checkpoints", "runs"):
         (Path("/vol") / d).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
+    os.environ["TENSORBOARD_LOGGING_DIR"] = f"/vol/runs/{out}"  # transformers 5 has no logging_dir argument
     extra = {
         "test_size": 0.03,
         "beta": beta,
@@ -84,7 +85,7 @@ def train(round_: str, base: str, out: str, beta: float, lr: float, sft_weight: 
         "save_only_model": True,
         "logging_steps": 2,
         "logging_first_step": True,
-        "report_to": "none",
+        "report_to": "tensorboard",  # event files in /vol/runs/<run>; training/runs.py pulls, views and shares them
         # Qwen3.5's own template with enable_thinking forced off: the prompt then ends in the empty
         # <think></think> block exactly as at sampling time (the default render ends in "<think>\n")
         "chat_template": "/data/dpo/qwen3.5-nothink.jinja",

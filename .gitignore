@@ -51,3 +51,4 @@ mc/mod/textcraft-build-*.jar
 
 # sampling logs (they carry local paths)
 training/logs/*_sample.log
+data/runs/

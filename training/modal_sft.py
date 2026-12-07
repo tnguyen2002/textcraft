@@ -58,13 +58,14 @@ def train(name: str, data: str, epochs: float, lr: float, max_steps: int, save_s
 
     import whitehalo as wh
 
-    for d in ("hf/datasets", "tmp", "checkpoints"):
+    for d in ("hf/datasets", "tmp", "checkpoints", "runs"):
         (Path("/vol") / d).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
     # Halo stages its config in the temp dir; a container can start with TMPDIR pointing somewhere read-only
     import tempfile
 
     os.environ["TMPDIR"], tempfile.tempdir = "/vol/tmp", None
+    os.environ["TENSORBOARD_LOGGING_DIR"] = f"/vol/runs/{name}"  # transformers 5 has no logging_dir argument
     out = Path("/vol/checkpoints") / name
     mistral = "mistral" in model.lower()  # settings of Halo's examples/sft/ministral3 recipe
     extra = {
@@ -91,7 +92,7 @@ def train(name: str, data: str, epochs: float, lr: float, max_steps: int, save_s
         "save_only_model": True,
         "logging_steps": 5,
         "logging_first_step": True,
-        "report_to": "none",
+        "report_to": "tensorboard",  # event files in /vol/runs/<run>; training/runs.py pulls, views and shares them
         "log_decoded_samples": True,
     }
     if max_steps > 0:
