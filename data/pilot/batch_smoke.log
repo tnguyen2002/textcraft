@@ -1,0 +1,19 @@
+claude-opus-5-5 (batch)  12 sampled, 0 done, 0 in open batches, 12 to submit
+  submitted msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: 12 requests
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: in_progress, 12 processing, 0 succeeded, 0 errored
+  collected msgbatch_01NaXe8LqSv6mtqjoQQEHv1L: 12 succeeded, 0 errored, 0 expired, 0 canceled  ($0.33)
+
+done this run: 12/12 executed, 0 failed, 0 API errors (rerun to resubmit those)
+output tokens: 30,340 (2,528 per prompt)
+cost, all batches for opus_low.jsonl: $0.33 ($0.00 before this run)  ->  $27.44 per 1k prompts

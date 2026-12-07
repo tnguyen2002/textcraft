@@ -1,34 +1,0 @@
-mlx:mlx-community/Qwen3.5-9B-MLX-4bit  300 pairs, 600 judgments to run
-Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 3904.65it/s]
-Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 3143.73it/s]
-  20/600  single-judgment accuracy 75%  unparsed 0  $0.000  4.0s/judgment
-  40/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.2s/judgment
-  60/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.3s/judgment
-  80/600  single-judgment accuracy 84%  unparsed 0  $0.000  4.2s/judgment
-  100/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.2s/judgment
-  120/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.2s/judgment
-  140/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.2s/judgment
-  160/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.2s/judgment
-  180/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.2s/judgment
-  200/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.1s/judgment
-  220/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.1s/judgment
-  240/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.2s/judgment
-  260/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.1s/judgment
-  280/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.1s/judgment
-  300/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.1s/judgment
-  320/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.1s/judgment
-  340/600  single-judgment accuracy 77%  unparsed 0  $0.000  4.1s/judgment
-  360/600  single-judgment accuracy 77%  unparsed 0  $0.000  4.1s/judgment
-  380/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.1s/judgment
-  400/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.1s/judgment
-  420/600  single-judgment accuracy 78%  unparsed 0  $0.000  4.1s/judgment
-  440/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.1s/judgment
-  460/600  single-judgment accuracy 79%  unparsed 0  $0.000  4.1s/judgment
-  480/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.1s/judgment
-  500/600  single-judgment accuracy 80%  unparsed 0  $0.000  4.1s/judgment
-  520/600  single-judgment accuracy 81%  unparsed 0  $0.000  4.1s/judgment
-  540/600  single-judgment accuracy 81%  unparsed 0  $0.000  4.1s/judgment
-  560/600  single-judgment accuracy 82%  unparsed 0  $0.000  4.1s/judgment
-  580/600  single-judgment accuracy 82%  unparsed 0  $0.000  4.1s/judgment
-  600/600  single-judgment accuracy 82%  unparsed 0  $0.000  4.1s/judgment
-done: 600 judgments, $0.000 ($0.00 per 1k judgments)

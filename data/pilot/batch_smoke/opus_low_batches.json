@@ -1,0 +1,23 @@
+{
+ "batches": [
+  {
+   "id": "msgbatch_01NaXe8LqSv6mtqjoQQEHv1L",
+   "ids": [
+    "dc6720b2ab87",
+    "881732301094",
+    "44fa9d89adbe",
+    "d67d8aa47fae",
+    "682cd2c0ee47",
+    "941d6bf9d6c2",
+    "677ab9515b51",
+    "c063eaaa6dae",
+    "6cb48662308c",
+    "1c76ace0ff86",
+    "08ec17bf1fca",
+    "14811cb5e404"
+   ],
+   "collected": true,
+   "cost": 0.3292718
+  }
+ ]
+}

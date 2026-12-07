@@ -25,3 +25,6 @@ data/sft/*/modal.log
 
 # programs the build server wrote for /build (mc/server.py)
 mc/logs/
+
+# pilot renders (kept locally; recreate with programs/pilot_teachers.py)
+data/pilot/*/renders/
