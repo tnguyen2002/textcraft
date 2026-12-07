@@ -321,17 +321,25 @@ public class TextcraftBuild implements ModInitializer {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
+        if (!animate && prompt.toLowerCase(Locale.ROOT).startsWith("animate ")) {
+            // "/build xlarge animate ...": the word came after the size, so it landed in the description
+            animate = true;
+            prompt = prompt.substring("animate ".length()).trim();
+            if (model.isEmpty()) model = "teacher";
+        }
         if (pending.containsKey(player.getUuid())) {
             src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
+        final String prompt_ = prompt, model_ = model;
+        final boolean animate_ = animate;
         Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(),
                 player.getHorizontalFacing(), null);
         pending.put(r.id, r);
-        src.sendFeedback(() -> Text.literal("Generating " + (animate ? "an animated " : "a ") + size + " build"
-                        + (model.isEmpty() ? "" : " with the " + model + " model")
+        src.sendFeedback(() -> Text.literal("Generating " + (animate_ ? "an animated " : "a ") + size + " build"
+                        + (model_.isEmpty() ? "" : " with the " + model_ + " model")
                         + (improve ? ", improving the prompt first" : "") + ": ").formatted(Formatting.GRAY)
-                .append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
+                .append(Text.literal(prompt_).formatted(Formatting.WHITE)), false);
 
         JsonObject body = new JsonObject();
         body.addProperty("prompt", prompt);
@@ -570,7 +578,8 @@ public class TextcraftBuild implements ModInitializer {
                     r.box);
             if (a != null) tell(pl, Text.literal("Animated: " + a.frames() + " frames, " + a.moving()
                     + " moving blocks, played by a command block at " + a.commandBlock().toShortString()
-                    + " (under the build).").formatted(Formatting.AQUA));
+                    + " (under the build). Command block chat output is off (gamerule commandBlockOutput false).")
+                    .formatted(Formatting.AQUA));
         } catch (Exception e) {
             LOG.error("could not install the animation", e);
             tell(pl, Text.literal("The build is placed, but its animation could not be set up: " + e).formatted(Formatting.YELLOW));

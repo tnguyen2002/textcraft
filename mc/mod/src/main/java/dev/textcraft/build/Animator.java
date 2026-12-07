@@ -109,6 +109,9 @@ final class Animator {
 
         ServerCommandSource src = server.getCommandSource().withSilent();
         server.getCommandManager().executeWithPrefix(src, "scoreboard objectives add " + OBJECTIVE + " dummy");
+        // the function command reports "Executed N commands" to every operator each time a command block runs it,
+        // which here is every tick; only this game rule stops that (TrackOutput does not)
+        server.getCommandManager().executeWithPrefix(src, "gamerule commandBlockOutput false");
         server.getCommandManager().executeWithPrefix(src, "reload"); // loads the new functions (and enables the pack)
 
         // frame 0 at every animated position (air included), so undo records each one

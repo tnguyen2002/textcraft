@@ -180,12 +180,13 @@ the build server running:
   build is finished, its redstone parts each get one update: dust connects, levers and torches power it, lamps
   light and powered pistons extend. Blocks that a piston pushes to a new position are not taken back by
   `/build undo`. TNT is never lit by this step, though a circuit that reaches it will light it.
-- `animate` (`/build animate [teacher|base|sft] [size] <description>`, the teacher unless another model is
-  named) asks for an animated build: windmill sails turn, a flag waves, a lamp sweeps. The model draws the
+- `animate` (`/build animate [teacher|base|sft] [size] <description>`, or `/build <size> animate <description>`;
+  the teacher unless another model is named) asks for an animated build: windmill sails turn, a flag waves, a lamp sweeps. The model draws the
   moving part as 2–8 frames with `frame()` (`dsl/spec_animation.md`, added to the request), and the mod plays
   them in a loop with command blocks: it writes each frame as a function into a datapack in the world
   (`datapacks/textcraft_anim`, one `anim_<id>` folder per build), reloads datapacks, and places one
-  always-active repeating command block two blocks under the build that runs the clock every game tick. The
+  always-active repeating command block two blocks under the build that runs the clock every game tick (and
+  sets the game rule `commandBlockOutput` to false, or every tick would print "Executed N commands" in chat). The
   animation keeps going whenever the area is loaded, also without the mod, and `/build undo` removes the
   command block and puts back every animated position. A medium windmill took 20 s and ~$0.08 (Dec 7 2026:
   4 frames, 305 moving blocks). Animated builds can't be `/refine`d yet. Command blocks work in
