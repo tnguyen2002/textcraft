@@ -41,6 +41,10 @@ def _int(v, name: str) -> int:
     return v
 
 
+MAX_FRAMES = 16
+MIN_FRAME_TICKS, MAX_FRAME_TICKS = 2, 200
+MAX_ANIMATED = 20_000  # animated positions × frames: each becomes a /setblock line in the game
+
 SET_MODES = ("replace", "destroy", "keep")
 FILL_MODES = ("replace", "destroy", "keep", "outline", "hollow")
 
@@ -76,6 +80,11 @@ class Grid:
         self.writes = 0
         self.ops = 0
         self.max_writes = max_writes
+        # animation (frame()): the grid before the first frame, and each finished frame's grid and duration
+        self._base: np.ndarray | None = None
+        self.frames: list[np.ndarray] = []
+        self.frame_ticks: list[int] = []
+        self._ticks = 0
 
     # --- internals ------------------------------------------------------------------------------
 
@@ -146,12 +155,64 @@ class Grid:
         else:  # replace / destroy
             view[...] = val
 
+    # --- animation ------------------------------------------------------------------------------
+
+    def frame(self, ticks=10) -> None:
+        """Start the next animation frame. The first call keeps everything built so far as the static part;
+        each frame then starts again from that static part, and the building calls after frame() draw what
+        this frame shows on top of it. `ticks` is how long the frame stays up (20 ticks = 1 second).
+        In the game the frames play in a loop."""
+        t = _int(ticks, "ticks")
+        if not MIN_FRAME_TICKS <= t <= MAX_FRAME_TICKS:
+            raise DSLError(f"ticks must be between {MIN_FRAME_TICKS} and {MAX_FRAME_TICKS}, got {t}")
+        if len(self.frames) + (self._base is not None) >= MAX_FRAMES:
+            raise DSLLimit(f"too many frames (at most {MAX_FRAMES})")
+        if self._base is None:
+            self._base = self.idx.copy()
+        else:
+            self.frames.append(self.idx)
+            self.frame_ticks.append(self._ticks)
+            self.idx = self._base.copy()
+        self._ticks = t
+
+    def close_frames(self) -> None:
+        """End of the program: keep the last frame. Leaves self.idx on frame 0 (what a still picture shows)."""
+        if self._base is None:
+            return
+        self.frames.append(self.idx)
+        self.frame_ticks.append(self._ticks)
+        self.idx = self.frames[0]
+
+    def animation(self) -> dict | None:
+        """{"ticks": [per frame], "frames": [[[x, y, z, block], ...] per frame]}: for every position that is not the
+        same in all frames, its block in each frame ("air" for empty). None for a still build or one whose frames
+        are all the same."""
+        if len(self.frames) < 2:
+            return None
+        stack = np.stack(self.frames)
+        moving = np.argwhere((stack != stack[0]).any(axis=0))
+        if not len(moving):
+            return None
+        if len(moving) * len(self.frames) > MAX_ANIMATED:
+            raise DSLError(f"the animation changes too many blocks ({len(moving):,} positions × {len(self.frames)} "
+                           f"frames; keep it under {MAX_ANIMATED:,}): animate a smaller part")
+        frames = []
+        for g in self.frames:
+            vals = g[moving[:, 0], moving[:, 1], moving[:, 2]]
+            frames.append([[int(x), int(y), int(z), self.palette[v] or "air"] for (x, y, z), v in zip(moving, vals)])
+        return {"ticks": list(self.frame_ticks), "frames": frames}
+
     # --- post-processing + export ---------------------------------------------------------------
 
     def finalize(self) -> None:
-        """Auto block states: door/tall-plant halves, and pane/fence/wall connections."""
-        self._two_tall()
-        self._connections()
+        """Auto block states: door/tall-plant halves, and pane/fence/wall connections (in every frame)."""
+        grids = self.frames or [self.idx]
+        for i, g in enumerate(grids):
+            self.idx = g
+            self._two_tall()
+            self._connections()
+            grids[i] = self.idx
+        self.idx = grids[0]
 
     def _ids_where(self, pred) -> list[int]:
         return [i for i, b in enumerate(self.palette) if b is not None and pred(b)]

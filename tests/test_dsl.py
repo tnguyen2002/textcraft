@@ -328,3 +328,26 @@ def test_set_block_takes_a_replace_filter_like_fill():
     assert at(b, 0, 0, 0) == "mossy_stone_bricks" and at(b, 1, 0, 0) == "stone_bricks" and at(b, 2, 0, 0) is None
     r = execute("safeFill(0,0,0,3,0,3,'stone_bricks')\nsafeSetBlock(1,0,1,'andesite',{'replaceFilter':'stone_bricks'})")
     assert r["ok"] and r["stats"]["warnings"] == 0
+
+
+def test_frames_start_from_the_static_part_and_list_only_what_moves():
+    from dsl.sandbox import run_program
+    r = run_program('safeFill(0,0,0,2,0,2,"stone")\n'
+                    'frame(ticks=4)\nsafeSetBlock(0,1,0,"glass")\n'
+                    'frame(ticks=8)\nsafeSetBlock(2,1,2,"glass")\nsafeSetBlock(1,0,1,"gold_block")\n')
+    assert r["ok"] and r["stats"]["frames"] == 2 and r["stats"]["animated_blocks"] == 3
+    a = r["animation"]
+    assert a["ticks"] == [4, 8]
+    f0, f1 = ({(x, y, z): b for x, y, z, b in f} for f in a["frames"])
+    assert f0 == {(0, 1, 0): "glass", (2, 1, 2): "air", (1, 0, 1): "stone"}
+    assert f1 == {(0, 1, 0): "air", (2, 1, 2): "glass", (1, 0, 1): "gold_block"}
+    still = {(x, y, z): r["build"]["palette"][i] for x, y, z, i in r["build"]["blocks"]}
+    assert still[(0, 1, 0)] == "glass" and (2, 1, 2) not in still  # the still build is frame 0
+
+
+def test_frames_that_never_differ_and_bad_ticks():
+    from dsl.sandbox import run_program
+    r = run_program('frame()\nsafeSetBlock(0,0,0,"stone")\nframe()\nsafeSetBlock(0,0,0,"stone")\n')
+    assert r["ok"] and "animation" not in r
+    r = run_program('frame(ticks=1)\nsafeSetBlock(0,0,0,"stone")\n')
+    assert r["ok"] and "ticks must be between" in r["warnings"][0]["message"]

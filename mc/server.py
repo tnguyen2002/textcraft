@@ -1,7 +1,7 @@
 """Local build server for the Minecraft /build command.
 
 POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|xlarge",
-             "model": "default|base|sft|teacher|agent", "improve": false}
+             "model": "default|base|sft|teacher|agent", "improve": false, "animate": false}
      "model" is optional: "default" (or "base") is the student on the server's backend (the base Qwen3.5-4B,
      no post-training); "sft" is the student distilled from the teacher (--sft-model, on Modal; sampled with
      thinking on and no system prompt, and its requests are always rewritten into detailed ones first, as if
@@ -29,6 +29,10 @@ POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|x
      code appended, so it can be sent back as "refine" again for the next change. Streamed diffs are against
      the earlier build, which the client already has. "size" should be the earlier build's; "improve" is
      ignored and "agent" is served by the teacher in one pass.
+     "animate": true asks for an animated build: the model gets dsl/spec_animation.md and draws the moving
+     part as frames with frame(); the reply (or the final event) then carries "animation": {"ticks": [...],
+     "frames": [[[x, y, z, "blockstate"], ...], ...]}, every animated position's block in each frame, which
+     the mod plays in a loop with a command block. Ignored with "refine"; "agent" is served by the teacher.
 POST /build/stream (same body) -> newline-delimited JSON events, sent while the model writes the program:
   {"type": "start", "size": ..., "max_edge": ..., "grid": 64 or 128, "backend": ...}
   {"type": "prompt", "prompt": ...}   only with "improve": true: the rewritten prompt the build is made from
@@ -100,14 +104,21 @@ def time_limit_of(grid: int) -> float:
     return 2.0 if grid <= 64 else 6.0  # the 128 grid has 8x the cells
 
 
+ANIMATION_SPEC = (Path(__file__).resolve().parent.parent / "dsl" / "spec_animation.md").read_text()
+
+
 def request_text(rec: dict) -> str:
-    """The user turn: programs.generate.user_message, plus the grid's size when it is not the usual 64."""
+    """The user turn: programs.generate.user_message, plus the grid's size when it is not the usual 64, plus
+    the animation reference (dsl/spec_animation.md) when rec["animate"] (kept out of the cached system prompt)."""
     grid = grid_of(rec["max_edge"])
-    if grid == 64:
-        return user_message(rec)
-    return (f"{user_message(rec)}\n\nFor this request the grid is {grid}×{grid}×{grid}, not 64: SIZE = {grid}, "
-            f"coordinates run from 0 to {grid - 1} on every axis, the footprint should be centred near "
-            f"x = {grid // 2}, z = {grid // 2}, and the program may take up to {time_limit_of(grid):.0f} seconds.")
+    text = user_message(rec)
+    if grid != 64:
+        text += (f"\n\nFor this request the grid is {grid}×{grid}×{grid}, not 64: SIZE = {grid}, "
+                 f"coordinates run from 0 to {grid - 1} on every axis, the footprint should be centred near "
+                 f"x = {grid // 2}, z = {grid // 2}, and the program may take up to {time_limit_of(grid):.0f} seconds.")
+    if rec.get("animate"):
+        text += f"\n\n{ANIMATION_SPEC}\nMake this build animated: decide what in it should move, and draw that motion with frame()."
+    return text
 
 
 def refine_text(rec: dict, base: dict) -> str:
@@ -644,9 +655,12 @@ class Builder:
         return self.improver(prompt.strip(), size, SIZES[size])
 
     def build(self, prompt: str, size: str, model: str = "default", improve: bool = False,
-              refine: dict | None = None) -> dict:
+              refine: dict | None = None, animate: bool = False) -> dict:
         if refine:  # one pass on top of the earlier program: no prompt rewrite, no review loop
             model, improve = "teacher" if model == "agent" else model, False
+        animate = animate and not refine
+        if animate and model == "agent":  # the review loop looks at still renders: animate with the teacher
+            model = "teacher"
         if model == "agent":  # the same loop as when streaming; return what its final event describes
             events = list(self.agent_stream(prompt, size, improve=improve))
             final, improved = events[-1], next((e["prompt"] for e in events if e["type"] == "prompt"), None)
@@ -656,7 +670,7 @@ class Builder:
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else "medium"
-        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
         base = load_base(refine, rec["prompt"], grid_of(rec["max_edge"])) if refine else None
         messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
         t0, cost, cold, tried, errors = time.time(), 0.0, False, 0, []
@@ -678,6 +692,7 @@ class Builder:
                 _, text, prog, res = pick(ran)
                 build = add_bed_heads(res["build"])
                 return {"ok": True, **build, "notes": notes_of(text), "program": prog, **extra,
+                        **({"animation": res["animation"]} if res.get("animation") else {}),
                         "warnings": warning_lines(res, after=base["lines"] if base else 0),
                         "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                            base)}
@@ -694,13 +709,18 @@ class Builder:
                 "cost_usd": round(cost, 4), "backend": backend.name, "model": model,
                 # a refinement counts the calls its new code had skipped, not the earlier program's again
                 "warnings": max(0, (res or {}).get("stats", {}).get("warnings", 0) - (base or {}).get("warnings", 0)),
+                **({"frames": res["stats"]["frames"], "animated_blocks": res["stats"]["animated_blocks"]}
+                   if res and res.get("animation") else {}),
                 **({"refined": True} if base else {})}
 
     def build_stream(self, prompt: str, size: str, min_interval: float = 0.4, model: str = "default",
-                     improve: bool = False, refine: dict | None = None):
+                     improve: bool = False, refine: dict | None = None, animate: bool = False):
         """Yield the /build/stream events (see the module docstring)."""
         if refine:
             model, improve = "teacher" if model == "agent" else model, False
+        animate = animate and not refine
+        if animate and model == "agent":
+            model = "teacher"
         if model == "agent":
             yield from self.agent_stream(prompt, size, min_interval, improve)
             return
@@ -708,7 +728,7 @@ class Builder:
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else "medium"
-        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
         grid = grid_of(rec["max_edge"])
         base = load_base(refine, rec["prompt"], grid) if refine else None
         messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
@@ -764,6 +784,7 @@ class Builder:
                 put, gone = diff(sent, block_map(res["build"]))
                 yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text),
                        "program": prog, "warnings": warning_lines(res, after=base["lines"] if base else 0),
+                       **({"animation": res["animation"]} if res.get("animation") else {}),
                        "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                           base)}
                 return
@@ -917,14 +938,16 @@ def make_handler(builder: Builder):
             self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
 
-        def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None) -> None:
+        def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None,
+                    animate: bool = False) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             improved = None
             try:
-                for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine):
+                for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine,
+                                               animate=animate):
                     self._chunk({k: v for k, v in ev.items() if k not in ("_build", "rounds")})
                     if ev["type"] == "prompt":
                         improved = ev["prompt"]
@@ -975,6 +998,7 @@ def make_handler(builder: Builder):
                 if model not in MODELS:
                     return self._send(400, {"ok": False, "error": f"unknown model {model!r}: use one of {', '.join(MODELS)}"})
                 improve = bool(req.get("improve"))
+                animate = bool(req.get("animate"))
                 refine = req.get("refine")
                 if refine is not None:
                     if not isinstance(refine, dict) or not str(refine.get("program") or "").strip():
@@ -982,10 +1006,11 @@ def make_handler(builder: Builder):
                     refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
                 print(f"[build{'/stream' if path.endswith('stream') else ''}] {size}, {model} model"
                       f"{', improved prompt' if improve and not refine else ''}"
+                      f"{', animated' if animate and not refine else ''}"
                       f"{', refining ' + repr(refine['prompt']) if refine else ''}: {prompt}", flush=True)
                 if path == "/build/stream":
-                    return self._stream(prompt[:1000], size, model, improve, refine)
-                out = builder.build(prompt[:1000], size, model, improve, refine)
+                    return self._stream(prompt[:1000], size, model, improve, refine, animate)
+                out = builder.build(prompt[:1000], size, model, improve, refine, animate)
                 log_build(prompt[:1000], size, model, out, out.get("improved_prompt"), refine)
                 out.pop("rounds", None)
                 print(f"[build] -> ok={out['ok']} {json.dumps(out.get('info'))}", flush=True)

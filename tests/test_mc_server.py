@@ -367,3 +367,44 @@ def test_a_malformed_edit_block_is_rejected_not_pasted_into_the_program():
     bad = "<<<<<<< SEARCH\na = 1\n=======\na = 2\n=======\nb = 1\n>>>>>>> REPLACE"
     out, why = apply_edits("a = 1\nb = 1\n", parse_edits(bad))
     assert out is None and "malformed" in why
+
+
+ANIMATED = """Sails turn.
+```python
+safeFill(0, 0, 0, 4, 4, 4, "stone_bricks")
+for i in range(3):
+    frame(ticks=5)
+    safeSetBlock(i, 5, 2, "white_wool")
+```"""
+
+
+class FakeAnimate(FakeStream):
+    def generate(self, messages, n, temp, min_p, max_tokens):
+        self.seen = messages[0]["content"]
+        return {"texts": self.texts[:n], "gen_seconds": 1.0, "cost_usd": 0.001}
+
+    def stream(self, messages, n, temp, min_p, max_tokens, accept=None):
+        self.seen = messages[0]["content"]
+        yield from super().stream(messages, n, temp, min_p, max_tokens, accept)
+
+
+def test_animate_sends_the_animation_reference_and_returns_frames():
+    fake = FakeAnimate([ANIMATED])
+    out = Builder(fake, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10).build("a mill", "small", animate=True)
+    assert "frame(ticks=10)" in fake.seen and "Make this build animated" in fake.seen
+    assert out["ok"] and out["info"]["frames"] == 3 and out["info"]["animated_blocks"] == 3
+    anim = out["animation"]
+    assert anim["ticks"] == [5, 5, 5] and len(anim["frames"]) == 3
+    assert [0, 5, 2, "white_wool"] in anim["frames"][0] and [0, 5, 2, "air"] in anim["frames"][1]
+    states = {(x, y, z): out["palette"][i] for x, y, z, i in out["blocks"]}
+    assert states[(0, 5, 2)] == "white_wool" and (1, 5, 2) not in states  # the still build is frame 0
+
+
+def test_animate_stream_final_carries_frames_and_plain_builds_do_not():
+    fake = FakeAnimate([ANIMATED])
+    events = list(Builder(fake, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10)
+                  .build_stream("a mill", "small", animate=True))
+    assert events[-1]["type"] == "final" and len(events[-1]["animation"]["frames"]) == 3
+    plain = FakeAnimate([GOOD])
+    out = Builder(plain, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10).build("a hut", "small")
+    assert "animation" not in out and "frame(" not in plain.seen

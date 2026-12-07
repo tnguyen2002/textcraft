@@ -157,7 +157,7 @@ def namespace(grid: Grid, seed: int = 0, warnings: list | None = None) -> dict:
                     warnings.append(seen[key])
         return call
 
-    set_block, fill = guarded(grid.safeSetBlock), guarded(grid.safeFill)
+    set_block, fill, frame = guarded(grid.safeSetBlock), guarded(grid.safeFill), guarded(grid.frame)
     ns = {"__builtins__": dict(_SAFE_BUILTINS)}
     ns["__builtins__"]["print"] = lambda *a, **k: None
     rnd = _Random(seed)
@@ -167,6 +167,7 @@ def namespace(grid: Grid, seed: int = 0, warnings: list | None = None) -> dict:
         safeSetBlock=lambda x, y, z, blockType, options=None: set_block(x, y, z, blockType, options),
         safeFill=lambda x1, y1, z1, x2, y2, z2, blockType, options=None:
             fill(x1, y1, z1, x2, y2, z2, blockType, options),
+        frame=lambda ticks=10: frame(ticks),  # animation (documented only for animated requests)
     )
     return ns
 
@@ -198,8 +199,10 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
             raise ProgramError("RecursionError", "maximum recursion depth exceeded", _user_line(e.__traceback__)) from None
         except Exception as e:  # noqa: BLE001 - any program error invalidates the sample
             raise ProgramError(type(e).__name__, str(e), _user_line(e.__traceback__)) from None
+        grid.close_frames()
         try:
             grid.finalize()
+            animation = grid.animation()
         except (DSLError, B.BlockError) as e:
             raise ProgramError("DSLError", str(e)) from None
         except Exception as e:  # noqa: BLE001 - executor bug, not the program's fault; report it distinctly
@@ -223,4 +226,9 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         p = np.asarray(build["blocks"])[:, :3]
         stats["bbox"] = {"min": p.min(0).tolist(), "max": p.max(0).tolist(),
                          "size": (p.max(0) - p.min(0) + 1).tolist()}
-    return {"ok": True, "error": None, "build": build, "stats": stats, "warnings": warnings[:MAX_WARNINGS]}
+    out = {"ok": True, "error": None, "build": build, "stats": stats, "warnings": warnings[:MAX_WARNINGS]}
+    if animation:
+        out["animation"] = animation
+        stats["frames"] = len(animation["frames"])
+        stats["animated_blocks"] = len(animation["frames"][0])
+    return out

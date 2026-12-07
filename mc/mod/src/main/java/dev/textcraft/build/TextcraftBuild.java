@@ -164,14 +164,29 @@ public class TextcraftBuild implements ModInitializer {
                 var node = model.isEmpty() ? top : CommandManager.literal(model);
                 for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
                     node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
-                            .executes(c -> request(c, size, model, improve))));
+                            .executes(c -> request(c, size, model, improve, false))));
                 }
                 node.then(CommandManager.argument("description", StringArgumentType.greedyString())
-                        .executes(c -> request(c, config.defaultSize, model, improve)));
+                        .executes(c -> request(c, config.defaultSize, model, improve, false)));
                 if (!model.isEmpty()) top.then(node);
             }
             if (improve) root.then(top);
         }
+        // /build animate [teacher|base|sft] [size] <description>: an animated build (the teacher unless another
+        // model is named); the frames play in a loop from a command block under the build
+        var animate = CommandManager.literal("animate");
+        for (String model : new String[]{"teacher", "base", "sft", ""}) {
+            var node = model.isEmpty() ? animate : CommandManager.literal(model);
+            String m = model.isEmpty() ? "teacher" : model;
+            for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
+                node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
+                        .executes(c -> request(c, size, m, false, true))));
+            }
+            node.then(CommandManager.argument("description", StringArgumentType.greedyString())
+                    .executes(c -> request(c, config.defaultSize, m, false, true)));
+            if (!model.isEmpty()) animate.then(node);
+        }
+        root.then(animate);
         d.register(root);
         // /refine [teacher] <description>: change the last build; teacher: have Claude write the change,
         // whichever model made the build (without it, the model that made the build)
@@ -301,7 +316,8 @@ public class TextcraftBuild implements ModInitializer {
         return config.serverUrl.replaceAll("/+$", "") + path;
     }
 
-    private static int request(CommandContext<ServerCommandSource> c, String size, String model, boolean improve) throws CommandSyntaxException {
+    private static int request(CommandContext<ServerCommandSource> c, String size, String model, boolean improve,
+                               boolean animate) throws CommandSyntaxException {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
@@ -312,7 +328,8 @@ public class TextcraftBuild implements ModInitializer {
         Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(),
                 player.getHorizontalFacing(), null);
         pending.put(r.id, r);
-        src.sendFeedback(() -> Text.literal("Generating a " + size + " build" + (model.isEmpty() ? "" : " with the " + model + " model")
+        src.sendFeedback(() -> Text.literal("Generating " + (animate ? "an animated " : "a ") + size + " build"
+                        + (model.isEmpty() ? "" : " with the " + model + " model")
                         + (improve ? ", improving the prompt first" : "") + ": ").formatted(Formatting.GRAY)
                 .append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
 
@@ -321,6 +338,7 @@ public class TextcraftBuild implements ModInitializer {
         body.addProperty("size", size);
         if (!model.isEmpty()) body.addProperty("model", model);
         if (improve) body.addProperty("improve", true);
+        if (animate) body.addProperty("animate", true);
         MinecraftServer server = src.getServer();
         if (config.stream) startStream(server, r, body);
         else startPlain(server, r, body);
@@ -353,6 +371,10 @@ public class TextcraftBuild implements ModInitializer {
             return 0;
         }
         Built base = last.built;
+        if (base.program().contains("frame(")) {
+            src.sendError(Text.literal("Refining an animated build is not supported yet: /build undo it and make a new one."));
+            return 0;
+        }
         String m = model != null ? model : base.model();
         Request r = new Request(player.getUuid(), prompt, base.size(), m, last.world, player.getBlockPos(), base.facing(), base);
         pending.put(r.id, r);
@@ -453,6 +475,7 @@ public class TextcraftBuild implements ModInitializer {
                 }
                 pending.remove(r.id);
                 applyDiff(r, ev);
+                animate(server, server.getPlayerManager().getPlayer(r.id), r, r.job, ev);
                 finished(server.getPlayerManager().getPlayer(r.id), r, ev);
             }
             default -> { } // "progress": the periodic chat note covers it
@@ -532,6 +555,26 @@ public class TextcraftBuild implements ModInitializer {
         }
         tell(server.getPlayerManager().getPlayer(r.id),
                 Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+    }
+
+    /** A reply with "animation": write its frames and queue the command block that plays them (see Animator). */
+    private static void animate(MinecraftServer server, ServerPlayerEntity pl, Request r, PlaceJob job, JsonObject reply) {
+        if (!reply.has("animation") || job == null || r.base != null) return;
+        try {
+            Animator.Installed a = Animator.install(server, r.world, job, reply.getAsJsonObject("animation"),
+                    b -> worldPos(r, b),
+                    s -> r.states.computeIfAbsent(s, k -> {
+                        BlockState parsed = parseState(k);
+                        return parsed == null ? Blocks.AIR.getDefaultState() : parsed.rotate(r.rot);
+                    }),
+                    r.box);
+            if (a != null) tell(pl, Text.literal("Animated: " + a.frames() + " frames, " + a.moving()
+                    + " moving blocks, played by a command block at " + a.commandBlock().toShortString()
+                    + " (under the build).").formatted(Formatting.AQUA));
+        } catch (Exception e) {
+            LOG.error("could not install the animation", e);
+            tell(pl, Text.literal("The build is placed, but its animation could not be set up: " + e).formatted(Formatting.YELLOW));
+        }
     }
 
     private static Text summary(JsonObject info, int placed, boolean refined) {
@@ -698,6 +741,9 @@ public class TextcraftBuild implements ModInitializer {
         }
         ops.addAll(build);
         PlaceJob job = new PlaceJob(r.world, r.id, r.label, ops, true);
+        r.ox = ox; r.oy = oy; r.oz = oz;
+        r.box = new int[]{ox + minX, ox + maxX, oy, oy + maxY, oz + minZ, oz + maxZ};
+        animate(player.getServer(), player, r, job, resp);
         if (resp.has("program")) {
             Map<BlockPos, BlockState> desired = new HashMap<>();
             for (PlaceJob.Op op : build) desired.put(op.pos(), op.state());
