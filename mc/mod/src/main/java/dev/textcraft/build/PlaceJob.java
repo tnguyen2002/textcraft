@@ -44,6 +44,8 @@ public class PlaceJob {
     private int next = 0;
     /** True while more ops may still arrive (a streamed build); the job is done only once it is closed. */
     private boolean open = false;
+    /** Set once this job's build is complete: what /refine needs to change it (null for undo jobs). */
+    public TextcraftBuild.Built built;
 
     public PlaceJob(ServerWorld world, UUID player, String label, List<Op> ops, boolean record) {
         this.world = world;

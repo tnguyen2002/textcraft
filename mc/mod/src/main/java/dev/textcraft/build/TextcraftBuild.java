@@ -54,6 +54,9 @@ import java.util.stream.Stream;
  * /build [small|medium|large] <description>: asks the local textcraft build server for a build and places it
  * in front of the player, facing them. By default blocks appear while the model is still writing the program
  * (/build/stream). /build undo takes back the last build, or stops and takes back one in progress.
+ * /refine [teacher] <description>: asks for a change to the player's last build. The model is given the program
+ * behind it and writes code that runs after it; only the blocks that change are placed, as a step of its own
+ * for /build undo. It can be used again and again on the same build.
  */
 public class TextcraftBuild implements ModInitializer {
     public static final Logger LOG = LoggerFactory.getLogger("textcraft-build");
@@ -67,11 +70,21 @@ public class TextcraftBuild implements ModInitializer {
     private static volatile String backend = ""; // "mlx" or "modal", from the build server
     private static volatile boolean gpuOn = false; // this game turned the GPU on with /build gpu on
 
-    /** One /build in flight: where the player stood, and (once streaming) what has been placed. */
+    /**
+     * A finished build, kept on its PlaceJob so /refine can change it: the request and the program behind it,
+     * where grid (0, 0, 0) is in the world, and every block it has there. For a refined build `prompt` is
+     * still the first request and `program` holds the code of every refinement so far.
+     */
+    record Built(String prompt, String size, String model, String program, int ox, int oy, int oz,
+                 Direction facing, Map<BlockPos, BlockState> desired, int[] box) {}
+
+    /** One /build or /refine in flight: where the player stood, and (once streaming) what has been placed. */
     private static final class Request {
         final UUID id;
         final String prompt, size;
-        final String model; // "" for the server's default (the trained model), "teacher" or "mcbench"
+        final Built base; // /refine: the build being changed (null for /build)
+        final String label; // names the job in /build undo
+        final String model; // "" for the server's default (the student), "teacher" or "agent"
         final ServerWorld world;
         final BlockPos pos;
         final Direction facing;
@@ -88,8 +101,18 @@ public class TextcraftBuild implements ModInitializer {
         int[] box; // cleared region so far: minX, maxX, minY, maxY, minZ, maxZ (world coordinates)
         int unknown;
 
-        Request(UUID id, String prompt, String size, String model, ServerWorld world, BlockPos pos, Direction facing) {
+        Request(UUID id, String prompt, String size, String model, ServerWorld world, BlockPos pos, Direction facing,
+                Built base) {
             this.id = id;
+            this.base = base;
+            this.label = base == null ? prompt : "refine: " + prompt;
+            if (base != null) { // same place and blocks as the build being changed
+                ox = base.ox();
+                oy = base.oy();
+                oz = base.oz();
+                desired.putAll(base.desired());
+                box = base.box() == null ? null : base.box().clone();
+            }
             this.prompt = prompt;
             this.size = size;
             this.model = model;
@@ -129,15 +152,15 @@ public class TextcraftBuild implements ModInitializer {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
         }));
-        // /build [improve] [teacher|mcbench] [small|medium|large] <description>
+        // /build [improve] [teacher|agent] [small|medium|large|xlarge] <description>
         //   improve: an LLM first rewrites the description into a more detailed one
-        //   no model word: the server's trained model; teacher: Claude with the DSL; mcbench: Claude with
-        //   only MC-Bench's two functions (setblock and fill)
+        //   no model word: the server's student model; teacher: Claude; agent: Claude, which is then shown
+        //   renders of its build and revises it
         for (boolean improve : new boolean[]{true, false}) {
             var top = improve ? CommandManager.literal("improve") : root;
-            for (String model : new String[]{"teacher", "mcbench", ""}) {
+            for (String model : new String[]{"teacher", "agent", ""}) {
                 var node = model.isEmpty() ? top : CommandManager.literal(model);
-                for (String size : new String[]{"small", "medium", "large"}) {
+                for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
                     node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
                             .executes(c -> request(c, size, model, improve))));
                 }
@@ -148,6 +171,13 @@ public class TextcraftBuild implements ModInitializer {
             if (improve) root.then(top);
         }
         d.register(root);
+        // /refine [teacher] <description>: change the last build; teacher: have Claude write the change,
+        // whichever model made the build (without it, the model that made the build)
+        var refine = CommandManager.literal("refine").requires(s -> s.hasPermissionLevel(2));
+        refine.then(CommandManager.literal("teacher").then(CommandManager.argument("description", StringArgumentType.greedyString())
+                .executes(c -> refine(c, "teacher"))));
+        refine.then(CommandManager.argument("description", StringArgumentType.greedyString()).executes(c -> refine(c, null)));
+        d.register(refine);
     }
 
     // ---- geometry ------------------------------------------------------------------------------------------
@@ -277,7 +307,8 @@ public class TextcraftBuild implements ModInitializer {
             src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
-        Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(), player.getHorizontalFacing());
+        Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(),
+                player.getHorizontalFacing(), null);
         pending.put(r.id, r);
         src.sendFeedback(() -> Text.literal("Generating a " + size + " build" + (model.isEmpty() ? "" : " with the " + model + " model")
                         + (improve ? ", improving the prompt first" : "") + ": ").formatted(Formatting.GRAY)
@@ -292,6 +323,62 @@ public class TextcraftBuild implements ModInitializer {
         if (config.stream) startStream(server, r, body);
         else startPlain(server, r, body);
         return 1;
+    }
+
+    /** The player's newest build that has not been undone: one still being placed, else the last one placed. */
+    private static PlaceJob lastBuild(UUID id) {
+        for (int i = jobs.size() - 1; i >= 0; i--) {
+            PlaceJob j = jobs.get(i);
+            if (j.player.equals(id) && j.built != null) return j;
+        }
+        Deque<PlaceJob> h = history.get(id);
+        PlaceJob j = h == null ? null : h.peekFirst();
+        return j != null && j.built != null ? j : null;
+    }
+
+    /** /refine: like /build, but the server gets the last build's program and sends back only what changes. */
+    private static int refine(CommandContext<ServerCommandSource> c, String model) throws CommandSyntaxException {
+        ServerCommandSource src = c.getSource();
+        ServerPlayerEntity player = src.getPlayerOrThrow();
+        String prompt = StringArgumentType.getString(c, "description").trim();
+        if (pending.containsKey(player.getUuid())) {
+            src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
+            return 0;
+        }
+        PlaceJob last = lastBuild(player.getUuid());
+        if (last == null) {
+            src.sendError(Text.literal("Nothing to refine: make a build with /build first."));
+            return 0;
+        }
+        Built base = last.built;
+        String m = model != null ? model : base.model();
+        Request r = new Request(player.getUuid(), prompt, base.size(), m, last.world, player.getBlockPos(), base.facing(), base);
+        pending.put(r.id, r);
+        src.sendFeedback(() -> Text.literal("Refining \"" + base.prompt() + "\"" + (m.isEmpty() ? "" : " with the " + m + " model")
+                + ": ").formatted(Formatting.GRAY).append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
+
+        JsonObject body = new JsonObject();
+        body.addProperty("prompt", prompt);
+        body.addProperty("size", base.size());
+        if (!m.isEmpty()) body.addProperty("model", m);
+        JsonObject of = new JsonObject();
+        of.addProperty("program", base.program());
+        of.addProperty("prompt", base.prompt());
+        body.add("refine", of);
+        MinecraftServer server = src.getServer();
+        if (config.stream) startStream(server, r, body);
+        else startPlain(server, r, body);
+        return 1;
+    }
+
+    /** The request's build is complete (its last ops are queued): keep what /refine needs, and tell the player. */
+    private static void finished(ServerPlayerEntity pl, Request r, JsonObject reply) {
+        if (reply.has("program"))
+            r.job.built = new Built(r.base != null ? r.base.prompt() : r.prompt, r.size, r.model,
+                    reply.get("program").getAsString(), r.ox, r.oy, r.oz, r.facing, r.desired, r.box);
+        r.job.setOpen(false);
+        tell(pl, summary(reply.has("info") ? reply.getAsJsonObject("info") : new JsonObject(), r.desired.size(), r.base != null));
+        if (r.unknown > 0) tell(pl, Text.literal(r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
     }
 
     private static void startStream(MinecraftServer server, Request r, JsonObject body) {
@@ -335,14 +422,17 @@ public class TextcraftBuild implements ModInitializer {
         switch (type) {
             case "start" -> {
                 if (ev.has("backend") && r.model.isEmpty()) backend = ev.get("backend").getAsString();
-                int maxEdge = ev.get("max_edge").getAsInt();
-                // anchor: the grid centre lands centred in front of the player, gap + half the size limit away
-                int[] c = rotXZ(r.rot, GRID_CENTRE, GRID_CENTRE);
-                int reach = config.gap + 1 + maxEdge / 2;
-                r.ox = r.pos.getX() + r.facing.getOffsetX() * reach - c[0];
-                r.oz = r.pos.getZ() + r.facing.getOffsetZ() * reach - c[1];
-                r.oy = r.pos.getY();
-                r.job = new PlaceJob(r.world, r.id, r.prompt, new ArrayList<>(), true);
+                if (r.base == null) { // a refinement keeps the anchor of the build it changes
+                    int maxEdge = ev.get("max_edge").getAsInt();
+                    // anchor: the grid centre lands centred in front of the player, gap + half the size limit away
+                    int centre = ev.has("grid") ? ev.get("grid").getAsInt() / 2 : GRID_CENTRE; // xlarge: a 128 grid
+                    int[] c = rotXZ(r.rot, centre, centre);
+                    int reach = config.gap + 1 + maxEdge / 2;
+                    r.ox = r.pos.getX() + r.facing.getOffsetX() * reach - c[0];
+                    r.oz = r.pos.getZ() + r.facing.getOffsetZ() * reach - c[1];
+                    r.oy = r.pos.getY();
+                }
+                r.job = new PlaceJob(r.world, r.id, r.label, new ArrayList<>(), true);
                 r.job.setOpen(true);
                 jobs.add(r.job);
             }
@@ -350,6 +440,8 @@ public class TextcraftBuild implements ModInitializer {
                     + Math.round(ev.get("seconds").getAsDouble()) + "s, building…").formatted(Formatting.GREEN));
             case "prompt" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Improved prompt: ")
                     .formatted(Formatting.GRAY).append(Text.literal(ev.get("prompt").getAsString()).formatted(Formatting.WHITE)));
+            case "note" -> tell(server.getPlayerManager().getPlayer(r.id),
+                    Text.literal("textcraft: " + ev.get("text").getAsString()).formatted(Formatting.GRAY));
             case "blocks" -> applyDiff(r, ev);
             case "final" -> {
                 if (!ev.get("ok").getAsBoolean()) {
@@ -359,10 +451,7 @@ public class TextcraftBuild implements ModInitializer {
                 }
                 pending.remove(r.id);
                 applyDiff(r, ev);
-                r.job.setOpen(false);
-                ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
-                tell(pl, summary(ev.has("info") ? ev.getAsJsonObject("info") : new JsonObject(), r.desired.size()));
-                if (r.unknown > 0) tell(pl, Text.literal(r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
+                finished(server.getPlayerManager().getPlayer(r.id), r, ev);
             }
             default -> { } // "progress": the periodic chat note covers it
         }
@@ -443,7 +532,7 @@ public class TextcraftBuild implements ModInitializer {
                 Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
     }
 
-    private static Text summary(JsonObject info, int placed) {
+    private static Text summary(JsonObject info, int placed, boolean refined) {
         StringBuilder msg = new StringBuilder(placed + " blocks");
         if (info.has("bbox")) {
             JsonArray bb = info.getAsJsonArray("bbox");
@@ -453,7 +542,10 @@ public class TextcraftBuild implements ModInitializer {
         if (info.has("cost_usd") && info.get("cost_usd").getAsDouble() > 0)
             msg.append(String.format(Locale.ROOT, ", ~$%.3f %s", info.get("cost_usd").getAsDouble(),
                     info.has("backend") && "claude".equals(info.get("backend").getAsString()) ? "API" : "GPU"));
-        msg.append(". /build undo removes it.");
+        if (info.has("warnings") && info.get("warnings").getAsInt() > 0)
+            msg.append(", ").append(info.get("warnings").getAsInt()).append(" invalid block call(s) skipped");
+        msg.append(refined ? ". /build undo takes this change back; /refine again for more."
+                : ". /build undo removes it; /refine <change> alters it.");
         if (info.has("passed_filters") && !info.get("passed_filters").getAsBoolean())
             msg.append(" (No candidate passed the quality checks; this is the best that ran.)");
         return Text.literal(msg.toString()).formatted(Formatting.GREEN);
@@ -477,7 +569,9 @@ public class TextcraftBuild implements ModInitializer {
             pending.remove(r.id);
             ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
             try {
-                placeWhole(pl, r, JsonParser.parseString(resp.body()).getAsJsonObject());
+                JsonObject reply = JsonParser.parseString(resp.body()).getAsJsonObject();
+                if (r.base != null) placeRefined(pl, r, reply);
+                else placeWhole(pl, r, reply);
             } catch (RuntimeException e) {
                 LOG.error("bad build reply", e);
                 tell(pl, Text.literal("Could not use the server's reply: " + e).formatted(Formatting.RED));
@@ -495,6 +589,44 @@ public class TextcraftBuild implements ModInitializer {
             } catch (RuntimeException ignored) {
             }
         });
+    }
+
+    /** /refine without streaming: the reply is the whole refined build; queue what differs from the build that stands. */
+    private static void placeRefined(ServerPlayerEntity player, Request r, JsonObject resp) {
+        if (!resp.has("ok") || !resp.get("ok").getAsBoolean()) {
+            String err = resp.has("error") ? resp.get("error").getAsString() : "unknown error";
+            tell(player, Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+            return;
+        }
+        JsonArray pal = resp.getAsJsonArray("palette");
+        JsonArray set = new JsonArray();
+        Set<BlockPos> kept = new HashSet<>();
+        for (JsonElement e : resp.getAsJsonArray("blocks")) {
+            JsonArray b = e.getAsJsonArray();
+            BlockPos p = worldPos(r, b);
+            kept.add(p);
+            BlockState now = r.desired.get(p);
+            String state = pal.get(b.get(3).getAsInt()).getAsString();
+            if (now != null && now == r.states.computeIfAbsent(state, k -> {
+                BlockState parsed = parseState(k);
+                if (parsed == null) r.unknown++;
+                return parsed == null ? Blocks.AIR.getDefaultState() : parsed.rotate(r.rot);
+            })) continue; // unchanged
+            JsonArray one = new JsonArray();
+            one.add(b.get(0)); one.add(b.get(1)); one.add(b.get(2)); one.add(state);
+            set.add(one);
+        }
+        r.job = new PlaceJob(r.world, r.id, r.label, new ArrayList<>(), true);
+        for (BlockPos p : new ArrayList<>(r.desired.keySet())) { // blocks the refinement took away
+            if (kept.contains(p)) continue;
+            r.desired.remove(p);
+            r.job.add(new PlaceJob.Op(p, Blocks.AIR.getDefaultState(), null));
+        }
+        JsonObject diff = new JsonObject();
+        diff.add("set", set);
+        applyDiff(r, diff);
+        jobs.add(r.job);
+        finished(player, r, resp);
     }
 
     private static void placeWhole(ServerPlayerEntity player, Request r, JsonObject resp) {
@@ -563,8 +695,15 @@ public class TextcraftBuild implements ModInitializer {
                     }
         }
         ops.addAll(build);
-        jobs.add(new PlaceJob(r.world, r.id, r.prompt, ops, true));
-        tell(player, summary(resp.has("info") ? resp.getAsJsonObject("info") : new JsonObject(), build.size()));
+        PlaceJob job = new PlaceJob(r.world, r.id, r.label, ops, true);
+        if (resp.has("program")) {
+            Map<BlockPos, BlockState> desired = new HashMap<>();
+            for (PlaceJob.Op op : build) desired.put(op.pos(), op.state());
+            job.built = new Built(r.prompt, r.size, r.model, resp.get("program").getAsString(), ox, oy, oz, r.facing,
+                    desired, new int[]{ox + minX, ox + maxX, oy, oy + maxY, oz + minZ, oz + maxZ});
+        }
+        jobs.add(job);
+        tell(player, summary(resp.has("info") ? resp.getAsJsonObject("info") : new JsonObject(), build.size(), false));
         if (unknown > 0) tell(player, Text.literal(unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
     }
 

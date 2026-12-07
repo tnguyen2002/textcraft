@@ -107,14 +107,9 @@ your last build. See the cost table in [README.md](README.md#what-a-build-costs-
    uv run modal setup
    ```
 
-2. The model checkpoint must be on that account's `textcraft` volume at `checkpoints/dpo_r3` (it is there if you
-   trained on this account). Otherwise download it from Hugging Face and copy it to the volume:
-
-   ```bash
-   uv run hf download tnguyen2002/textcraft-qwen3.5-4b --local-dir ~/textcraft-models/dpo_r3
-   uv run modal volume create textcraft --version 2
-   uv run modal volume put textcraft ~/textcraft-models/dpo_r3 checkpoints/dpo_r3
-   ```
+2. The student is the base `Qwen/Qwen3.5-4B`, which the GPU app downloads from Hugging Face the first time it
+   starts (to the account's `textcraft` volume, created on deploy; if the deploy says the volume is missing,
+   run `uv run modal volume create textcraft --version 2` first). No checkpoint has to be copied.
 3. Deploy the GPU app (once, and again after editing `mc/modal_app.py`; deploying costs nothing):
 
    ```bash
@@ -227,7 +222,8 @@ Commands:
 |---|---|
 | `/build <description>` | medium size (up to 32 blocks across) |
 | `/build small <description>` / `/build large <description>` | up to 16 / 64 blocks across |
-| `/build undo` | take back your last build (up to 5; also stops a build in progress) |
+| `/refine <change>` | change your last build (e.g. `/refine add a chimney`); can be repeated |
+| `/build undo` | take back your last build or refinement (up to 5; also stops a build in progress) |
 | `/build warm` | start the GPU now |
 | `/build gpu on` / `/build gpu off` | keep the GPU running (no cold starts, ~$4.29/hour) / let it stop |
 

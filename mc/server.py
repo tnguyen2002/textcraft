@@ -1,20 +1,36 @@
 """Local build server for the Minecraft /build command.
 
-POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large",
-             "model": "default|teacher|mcbench", "improve": false}
-     "model" is optional: "default" is the trained model on the server's backend; "teacher" is Claude
-     (Opus 5.5 unless --teacher-model says otherwise) through the Anthropic API, writing the textcraft DSL;
-     "mcbench" is the same Claude model restricted to MC-Bench's two functions, safeSetBlock and safeFill
-     (dsl/mcbench.py), to compare the two-tool setup with the DSL.
+POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|xlarge",
+             "model": "default|teacher|agent", "improve": false}
+     "model" is optional: "default" is the student on the server's backend (the base Qwen3.5-4B, no
+     post-training); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
+     Anthropic API. Both get the same system prompt and write a program that calls MC-Bench's two functions,
+     safeSetBlock and safeFill (dsl/spec.md). A call with an invalid block, block state or option is a
+     warning, not an error: it is skipped and the rest of the program runs ("warnings" in the reply).
+     "agent" is the teacher in a review loop: it writes a program, the build is rendered from five views
+     (four corners and top-down), the model is shown the image and the warnings, and it changes the program
+     with search/replace edits, not a rewrite (after the first review always; later it may say it is done);
+     up to --agent-rounds revisions. Its system prompt also carries a list of what good builds have. The first program streams in
+     live; each revision is applied as one change. Renders are kept under mc/logs/renders/.
      "improve": true first has Claude rewrite the prompt into a more detailed build request (same subject,
      with concrete form, materials and features); the build is made from the rewritten prompt, which is
      returned as "improved_prompt" (and as a {"type": "prompt"} event when streaming).
   -> {"ok": true, "palette": ["stone_bricks", "oak_stairs[facing=east,half=bottom]", ...],
       "blocks": [[x, y, z, palette_index], ...], "notes": ..., "program": ..., "info": {...}}
      Coordinates follow dsl/spec.md: +x east, +z south, +y up, y = 0 is the first layer above the ground.
+     Sizes are the build's maximum edge: 16, 32, 64, and 128 for xlarge. An xlarge program runs on a
+     128×128×128 grid (the others on 64×64×64) and the request tells the model so.
+     "refine": {"program": ..., "prompt": ...} changes an earlier build instead of making a new one:
+     "program" is the program a previous reply returned and "prompt" the request it was written for, and
+     the request's own "prompt" is the change wanted. The model is shown the earlier program and writes
+     only the code to run after it, on the same grid. The reply's "program" is the earlier program with that
+     code appended, so it can be sent back as "refine" again for the next change. Streamed diffs are against
+     the earlier build, which the client already has. "size" should be the earlier build's; "improve" is
+     ignored and "agent" is served by the teacher in one pass.
 POST /build/stream (same body) -> newline-delimited JSON events, sent while the model writes the program:
-  {"type": "start", "size": ..., "max_edge": ..., "backend": ...}
+  {"type": "start", "size": ..., "max_edge": ..., "grid": 64 or 128, "backend": ...}
   {"type": "prompt", "prompt": ...}   only with "improve": true: the rewritten prompt the build is made from
+  {"type": "note", "text": ...}       agent only: what the review loop is doing now, for the player
   {"type": "ready", "seconds": ...}   only after a wait (cold start): the model has started writing
   {"type": "blocks", "set": [[x, y, z, "blockstate"], ...], "remove": [[x, y, z], ...], "tokens": n}
      diffs against everything sent so far: each finished top-level statement of the program-so-far is
@@ -30,17 +46,16 @@ GET /health -> {"ok": true, "backend": ...}
 Every finished build (prompt, model, the program the model wrote, stats) is appended to mc/logs/builds.jsonl,
 so the code behind a build can be read afterwards: `tail -1 mc/logs/builds.jsonl | jq -r .program`.
 
-Each request formats the prompt exactly like training (programs.generate.user_message, thinking off, no
-system prompt), samples n candidate programs in one batch, executes them in the DSL sandbox, and returns
+Each request sends the system prompt (programs.generate.SYSTEM: instructions + dsl/spec.md) and the user
+turn (programs.generate.user_message), thinking off, samples n candidate programs in one batch, executes
+them in the sandbox, and returns
 the first that passes the quality filters (filters.check_build), else the first that ran. If none ran it
 samples another batch, up to --tries batches.
 
 Backends:
     modal  the deployed Modal app (mc/modal_app.py, `uv run modal deploy mc/modal_app.py`), default
-    mlx    a local MLX copy of the checkpoint on Apple Silicon (--mlx-model path; see README)
-    claude used only for requests with "model": "teacher" or "mcbench", whichever backend the server runs.
-           The teacher gets the teacher system prompt (programs.generate.SYSTEM: instructions + dsl/spec.md);
-           mcbench gets the same instructions with the two-function reference (dsl.mcbench.SPEC). Both write
+    mlx    a local MLX copy of the model on Apple Silicon (--mlx-model path; see README)
+    claude used only for requests with "model": "teacher", whichever backend the server runs. It writes
            one candidate per try. Needs Anthropic credentials (ANTHROPIC_API_KEY in the environment or in the
            repo's .env).
 
@@ -52,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import json
 import os
 import random
@@ -65,23 +81,100 @@ from pathlib import Path
 
 from dsl import execute, execute_many
 from filters import check_build
-from dsl.mcbench import SPEC as MCBENCH_SPEC
-from programs.generate import SPEC, SYSTEM, extract_program, user_message
+from programs.generate import SYSTEM, extract_program, user_message
+from render.client import render_sheet
 
 # update_autoscaler is deprecated for Functions, but Cls instances (modal 1.7) have no .autoscaler yet
 warnings.filterwarnings("ignore", message=".*update_autoscaler.*")
 
-SIZES = {"small": 16, "medium": 32, "large": 64}
-MODELS = ("default", "teacher", "mcbench")
-API = {"mcbench": "mcbench"}  # which functions a model's programs may call (dsl.execute's api); others: the DSL
-# the teacher's instructions with the two-function reference in place of the DSL's
-MCBENCH_SYSTEM = (SYSTEM.replace(SPEC, MCBENCH_SPEC)
-                  .replace("long lists of place() calls", "long lists of safeSetBlock() calls")
-                  .replace("Keep the program under ~200 lines.", "Keep the program under ~300 lines."))
-assert "safeFill" in MCBENCH_SYSTEM and "roof_gable" not in MCBENCH_SYSTEM and "place()" not in MCBENCH_SYSTEM
+SIZES = {"small": 16, "medium": 32, "large": 64, "xlarge": 128}
+
+
+def grid_of(max_edge: int) -> int:
+    """Edge of the voxel grid a build of this size runs on: 64, or 128 when the build may be larger."""
+    return 128 if max_edge > 64 else 64
+
+
+def time_limit_of(grid: int) -> float:
+    return 2.0 if grid <= 64 else 6.0  # the 128 grid has 8x the cells
+
+
+def request_text(rec: dict) -> str:
+    """The user turn: programs.generate.user_message, plus the grid's size when it is not the usual 64."""
+    grid = grid_of(rec["max_edge"])
+    if grid == 64:
+        return user_message(rec)
+    return (f"{user_message(rec)}\n\nFor this request the grid is {grid}×{grid}×{grid}, not 64: SIZE = {grid}, "
+            f"coordinates run from 0 to {grid - 1} on every axis, the footprint should be centred near "
+            f"x = {grid // 2}, z = {grid // 2}, and the program may take up to {time_limit_of(grid):.0f} seconds.")
+
+
+def refine_text(rec: dict, base: dict) -> str:
+    """The user turn for a refinement: the original request, the program that stands, and the change wanted."""
+    return (f"{request_text({**rec, 'prompt': base['prompt']})}\n\n"
+            "That request has already been built. This program produced the build that stands now:\n\n"
+            f"```python\n{base['program']}\n```\n\n"
+            f"The player now asks for this change to it: {rec['prompt']}\n\n"
+            "Write only the code for this change. It is run directly after the program above, on the same grid: "
+            "every block that program placed is still there, and its variables and functions are still defined, "
+            "so you can use them. Do not repeat or rewrite the program above. To take blocks away, fill them with "
+            "\"air\". Leave everything the change does not concern as it is, and keep the build within the size "
+            "limit.\n\n"
+            "Reply with brief notes (a line or two), then only the new code in a single ```python block.")
+
+
+def load_base(refine: dict, change: str, grid: int) -> dict:
+    """The build a refinement starts from: `refine` ({"program", "prompt"}) executed again.
+
+    Adds "head" (the text new code is appended to: the program, then a comment naming the change), "lines"
+    (the lines in head, to tell the new code's warnings from the old), "map" (the build's block map),
+    "warnings" (how many calls the program skipped) and "time_limit" (for the program plus the new code)."""
+    program = refine["program"].rstrip()
+    res = execute(program, size=grid, time_limit=time_limit_of(grid))
+    if not res["ok"] or not res["build"]["blocks"]:
+        why = f"{res['error']['type']}: {res['error']['message']}" if not res["ok"] else "it places no blocks"
+        raise RuntimeError(f"the program of the build to refine does not run ({why})"[:250])
+    head = f"{program}\n\n# Refinement: {' '.join(change.split())}\n"
+    return {"prompt": refine.get("prompt", ""), "program": program, "head": head, "lines": head.count("\n"),
+            "map": block_map(res["build"]), "warnings": res["stats"].get("warnings", 0),
+            "time_limit": 2 * time_limit_of(grid)}
+
+
+MODELS = ("default", "teacher", "agent")
+EDIT_FORMAT = """<<<<<<< SEARCH
+(lines copied exactly from the current program, indentation included)
+=======
+(the lines that replace them)
+>>>>>>> REPLACE"""
+AGENT_SYSTEM = SYSTEM + f"""
+
+## What good builds have
+Builds that look good share a few habits. Use them when you write the program and check for them when you review it.
+- Shape first: settle the silhouette and proportions before the materials. A box with nice blocks still reads as a box. Break the outline with wings, towers, bays, overhangs, sloped or curved roofs, arches, and tapering.
+- Depth: no large flat surface. Set windows and doors one block into the wall, put pillars or buttresses proud of long walls, give roofs an overhang, add sills, lintels, cornices and a plinth so faces cast shadow lines.
+- A small deliberate palette: three to five blocks. One dominant wall block, a second for frames, corners and trim, a third for the roof, and one or two accents. Not one block everywhere, and not ten.
+- Texture within a family: scatter related blocks through a large surface (stone_bricks with cracked and mossy stone_bricks and andesite; planks with stripped logs) with a seeded random, so it looks weathered and not printed. Keep the variants close in tone.
+- Gradients: where a surface is tall, order blocks by lightness, darker and heavier at the base and lighter toward the top; blend where two materials meet instead of a hard line.
+- Detail with restraint: put detail where the eye goes (entrance, roofline, corners, windows) and leave calm areas between. Scale it to the build: a small build takes a few strong details.
+- Context: seat the build in its surroundings when there is room inside the size limit: a path to the door, a foundation that meets uneven ground, rocks, plants, water under a ship or a bridge. Never a bare slab under the build.
+
+## Review rounds
+After each program you write, it is executed and you are shown the result: one image with five renders of the build (four corner views and a top-down view), plus any calls that were skipped as invalid. Look at it as a critical builder would. First the request: is every feature there, in the right material, colour and count? If the request names a mechanism, the renders cannot show whether it works, so read the circuit in your program again and trace the power link by link against the Redstone section: source, powered block, each dust position, each part. A broken link is the first thing to fix, before anything cosmetic. Then structure: is anything floating, misaligned, facing the wrong way, clipped or out of proportion? Then the list above: is the outline boxy, is any large face flat or a single block, does the palette clash, is it sitting on nothing?
+
+Then change the program with edits, not a rewrite. Reply with a line or two naming what you are fixing, then one or more edit blocks in exactly this form, outside any code fence:
+
+{EDIT_FORMAT}
+
+- Every block has exactly one SEARCH line, one ======= line and one REPLACE line, in that order. One change per block.
+- Each SEARCH must match one place in the current program exactly, so copy enough lines to be unique, and no more than the lines you are changing plus what is needed to find them.
+- To add new code at the end of the program, leave SEARCH empty. Later calls overwrite earlier blocks, and safeFill(..., "air") removes them.
+- Edits apply in order to the current program, which is your last program with all earlier edits applied. Leave everything that already works untouched. Do not resend the whole program.
+- If the program failed with an error, fix it the same way.
+
+The first review always ends in edits: name the two or three weakest things you can see and fix them. In later reviews, reply with more edits, or with exactly DONE if no further change would clearly improve the build."""
 IMPROVE_SYSTEM = """You rewrite a player's short Minecraft build request into a more detailed one for a model that writes the build as a program.
 
-Keep the player's subject, style and every detail they gave. Add what a builder would need to decide: the overall form and proportions, the main materials as real Minecraft blocks (a small harmonious palette), the roof or top, openings, and a few distinctive exterior details. Do not add redstone, mobs, items, interiors the size cannot hold, terrain, or anything that contradicts the request.
+Keep the player's subject, style and every detail they gave. Add what a builder would need to decide: the overall form and proportions, the main materials as real Minecraft blocks (a small harmonious palette), the roof or top, openings, and a few distinctive exterior details. Do not add redstone, mobs, items, interiors the size cannot hold, terrain, or anything that contradicts the request. If the request itself is for something that works (a redstone or piston door, a trap, a farm, a light on a switch), keep that the point: say what it must do and how the player operates it, and keep the decoration you add modest so it does not bury the mechanism.
 
 The build must fit the size limit given with the request, so scale the detail to it: a few features for a small build, more for a large one.
 
@@ -93,6 +186,12 @@ GPU_PRICE = {"H100": 0.001192, "H200": 0.001386, "A100-80GB": 0.000747, "L40S": 
              "L4": 0.000206, "B200": 0.002081}
 
 
+def with_system(messages: list[dict]) -> list[dict]:
+    """The chat for an open-weight model: the system prompt, then the request. The student is the base model,
+    which only knows the building functions from this prompt."""
+    return [{"role": "system", "content": SYSTEM}, *messages]
+
+
 class ModalBackend:
     name = "modal"
 
@@ -102,7 +201,7 @@ class ModalBackend:
         self.builder = modal.Cls.from_name("textcraft-build", "Builder")()
 
     def generate(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int) -> dict:
-        r = self.builder.generate.remote(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+        r = self.builder.generate.remote(with_system(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
                                          seed=random.randrange(2**31))  # vLLM's default seed repeats builds
         secs = r["gen_seconds"] + r["load_seconds"]
         r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
@@ -126,7 +225,7 @@ class ModalBackend:
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None):
         """Yield {"texts", "stream_index", "done"}; candidate 0 is the one shown live."""
-        for r in self.builder.generate_stream.remote_gen(messages, n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+        for r in self.builder.generate_stream.remote_gen(with_system(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
                                                          seed=random.randrange(2**31)):
             r["stream_index"] = 0
             if r["done"]:
@@ -148,7 +247,8 @@ class MLXBackend:
         from mlx_lm import batch_generate
         from mlx_lm.sample_utils import make_sampler
 
-        prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False)
+        prompt = self.tokenizer.apply_chat_template(with_system(messages), add_generation_prompt=True,
+                                                    enable_thinking=False)
         t0 = time.time()
         with self.lock:
             resp = batch_generate(self.model, self.tokenizer, [prompt] * n, max_tokens=max_tokens,
@@ -168,7 +268,8 @@ class MLXBackend:
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
 
-        prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False)
+        prompt = self.tokenizer.apply_chat_template(with_system(messages), add_generation_prompt=True,
+                                                    enable_thinking=False)
         t0, texts, tokens = time.time(), [], []
         with self.lock:
             for i in range(n):
@@ -192,11 +293,14 @@ BUILD_LOG = Path(__file__).resolve().parent / "logs" / "builds.jsonl"
 LOG_LOCK = threading.Lock()
 
 
-def log_build(prompt: str, size: str, model: str, out: dict, improved: str | None = None) -> None:
+def log_build(prompt: str, size: str, model: str, out: dict, improved: str | None = None,
+              refine: dict | None = None) -> None:
     """Append one finished build to BUILD_LOG (best effort: a full disk must not fail the build)."""
     row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "prompt": prompt, "improved_prompt": improved,
+           "refine_of": refine["prompt"] if refine else None,
            "size": size, "model": model, "ok": out.get("ok"), "error": out.get("error"), "errors": out.get("errors"),
-           "notes": out.get("notes"), "program": out.get("program"), "info": out.get("info")}
+           "notes": out.get("notes"), "program": out.get("program"), "warnings": out.get("warnings"),
+           "rounds": out.get("rounds"), "info": out.get("info")}
     try:
         with LOG_LOCK:
             BUILD_LOG.parent.mkdir(exist_ok=True)
@@ -272,16 +376,18 @@ class ClaudeBackend:
             betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             messages=messages)
 
-    def _done(self, text: str, usage, t0: float) -> dict:
+    def _done(self, text: str, usage, t0: float, content=None) -> dict:
+        """`content` is the reply's content blocks (thinking included), to send back unchanged as the
+        assistant turn when the conversation continues (the agent loop)."""
         return {"texts": [text], "tokens": [usage.output_tokens], "stream_index": 0, "done": True,
                 "gen_seconds": time.time() - t0, "cold_start": False, "load_seconds": 0.0,
-                "cost_usd": round(claude_cost(usage), 4)}
+                "cost_usd": round(claude_cost(usage), 4), "content": content}
 
     def generate(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int) -> dict:
         t0 = time.time()
         with self._open(messages) as s:  # streamed so a long reply cannot hit the HTTP timeout
             final = s.get_final_message()
-        return self._done("".join(b.text for b in final.content if b.type == "text"), final.usage, t0)
+        return self._done("".join(b.text for b in final.content if b.type == "text"), final.usage, t0, final.content)
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None,
                every: float = 0.3):
@@ -293,7 +399,7 @@ class ClaudeBackend:
                     last = time.time()
                     yield {"texts": [text], "tokens": [len(text) // 4], "stream_index": 0, "done": False}
             final = s.get_final_message()
-        yield self._done(text, final.usage, t0)
+        yield self._done(text, final.usage, t0, final.content)
 
     def warm(self, wait: bool = False) -> str:
         return "the teacher needs no warm-up"
@@ -373,19 +479,47 @@ def diff(old: dict, new: dict) -> tuple[list, list]:
     return put, gone
 
 
-def evaluate(texts: list[str], max_edge: int, api: str = "dsl"):
-    """Execute each candidate; returns (ran, errors) with ran = [(index, passed, text, prog, result, check)]."""
+def evaluate(texts: list[str], max_edge: int, base: dict | None = None):
+    """Execute each candidate; returns (ran, errors) with ran = [(index, passed, text, prog, result, check)].
+
+    With `base` (load_base) each candidate is code for a refinement: it runs after the base program, `prog`
+    is the two together, and a candidate that leaves the build as it was counts as an error."""
     programs = [extract_program(t) for t in texts]
-    results = execute_many([p or "" for p in programs], api=api)
+    grid = grid_of(max_edge)
+    if base:
+        programs = [p and base["head"] + p for p in programs]
+    results = execute_many([p or "" for p in programs], size=grid,
+                           time_limit=base["time_limit"] if base else time_limit_of(grid))
     ran, errors = [], []
     for i, (text, prog, res) in enumerate(zip(texts, programs, results)):
         if prog is None or not res["ok"]:
             err = res["error"] if prog else {"type": "NoCode", "message": "no code block"}
             errors.append(f"{err['type']}: {err['message']}"[:200])
             continue
+        if not res["build"]["blocks"]:
+            errors.append(empty_message(res)[:200])
+            continue
+        if base and block_map(res["build"]) == base["map"]:
+            errors.append("NoChange: the new code changed no blocks")
+            continue
         chk = check_build(res["build"], max_edge, res["stats"].get("clipped", 0))
         ran.append((i, chk["pass"], text, prog, res, chk))
     return ran, errors
+
+
+def empty_message(res: dict) -> str:
+    w = res.get("warnings") or []
+    return "Empty: the program placed no blocks" + (f" (every call was skipped, e.g. {w[0]['message']})" if w else "")
+
+
+def warning_lines(res: dict, limit: int = 12, after: int = 0) -> list[str]:
+    """The skipped calls of an executed program, as text for the player, the log or the model. `after`: only
+    those past that line (a refinement's new code)."""
+    out = []
+    for w in [w for w in res.get("warnings") or [] if (w.get("line") or after + 1) > after][:limit]:
+        where = f"line {w['line']}: " if w.get("line") else ""
+        out.append(f"{where}{w['message']}" + (f" (x{w['count']})" if w.get("count", 1) > 1 else ""))
+    return out
 
 
 def pick(ran: list, prefer: int | None = None):
@@ -396,14 +530,50 @@ def pick(ran: list, prefer: int | None = None):
     return next((c for c in ran if c[1]), next((c for c in ran if c[0] == prefer), ran[0]))
 
 
+EDIT_RE = re.compile(r"^<{5,} *SEARCH[^\n]*\n(.*?)^={5,}[^\n]*\n(.*?)^>{5,} *REPLACE", re.DOTALL | re.MULTILINE)
+EDIT_HELP = "Reply with edit blocks (<<<<<<< SEARCH / ======= / >>>>>>> REPLACE) that change only the lines that need it."
+
+
+def parse_edits(text: str) -> list[tuple[str, str]]:
+    """The (search, replace) pairs of a reply's edit blocks, in order."""
+    return [(a.rstrip("\n"), b.rstrip("\n")) for a, b in EDIT_RE.findall(text)]
+
+
+def apply_edits(program: str, edits: list[tuple[str, str]]) -> tuple[str | None, str | None]:
+    """Apply the edits in order; returns (new program, None), or (None, why) and then nothing is applied.
+
+    A SEARCH must occur exactly once (compared without trailing spaces); an empty SEARCH appends."""
+    lines = [l.rstrip() for l in program.rstrip("\n").split("\n")]
+    for k, (search, replace) in enumerate(edits, 1):
+        if any(re.match(r"(<{5,}|={5,}|>{5,})", l) for l in (search + "\n" + replace).split("\n")):
+            return None, (f"Edit {k} is malformed: a block has exactly one <<<<<<< SEARCH line, one ======= line "
+                          f"and one >>>>>>> REPLACE line, and those markers cannot appear inside it. "
+                          f"No edit of that reply was applied.")
+        new = [l.rstrip() for l in replace.split("\n")] if replace.strip() else []
+        if not search.strip():
+            lines += new
+            continue
+        want = [l.rstrip() for l in search.split("\n")]
+        hits = [i for i in range(len(lines) - len(want) + 1) if lines[i:i + len(want)] == want]
+        if len(hits) != 1:
+            why = ("its SEARCH text is not in the current program (it must match exactly, indentation included)"
+                   if not hits else f"its SEARCH text matches {len(hits)} places; include more surrounding lines")
+            return None, f"Edit {k} could not be applied: {why}. No edit of that reply was applied."
+        lines[hits[0]:hits[0] + len(want)] = new
+    return "\n".join(lines) + "\n", None
+
+
 class Builder:
     def __init__(self, backend, n: int, tries: int, temp: float, min_p: float, max_tokens: int,
-                 gpu_max_idle: float = 30 * 60, models: dict | None = None, improver=None) -> None:
+                 gpu_max_idle: float = 30 * 60, models: dict | None = None, improver=None,
+                 agent_rounds: int = 2, renderer=None) -> None:
         """`models` maps a model name other than "default" to a zero-argument function that makes its backend
         (called on first use). `improver(prompt, size, max_edge) -> (prompt, cost)` serves "improve": true."""
         self.backend, self.n, self.tries = backend, n, tries
         self.make, self.made, self.models_lock = models or {}, {}, threading.Lock()
         self.improver = improver
+        # agent: revisions after the first program, and build -> PNG bytes of its 5-view sheet
+        self.agent_rounds, self.renderer = agent_rounds, renderer
         self.temp, self.min_p, self.max_tokens = temp, min_p, max_tokens
         self.gpu_on, self.gpu_max_idle, self.last_used = False, gpu_max_idle, time.time()
         self.gpu_lock = threading.Lock()
@@ -441,62 +611,85 @@ class Builder:
             raise RuntimeError("this server has no prompt improver")
         return self.improver(prompt.strip(), size, SIZES[size])
 
-    def build(self, prompt: str, size: str, model: str = "default", improve: bool = False) -> dict:
+    def build(self, prompt: str, size: str, model: str = "default", improve: bool = False,
+              refine: dict | None = None) -> dict:
+        if refine:  # one pass on top of the earlier program: no prompt rewrite, no review loop
+            model, improve = "teacher" if model == "agent" else model, False
+        if model == "agent":  # the same loop as when streaming; return what its final event describes
+            events = list(self.agent_stream(prompt, size, improve=improve))
+            final, improved = events[-1], next((e["prompt"] for e in events if e["type"] == "prompt"), None)
+            out = {k: v for k, v in final.items() if k not in ("type", "set", "remove", "_build")}
+            return {**out, **(final.get("_build") or {}), **({"improved_prompt": improved} if improved else {})}
         backend = self.backend_for(model)
-        n, api = getattr(backend, "n", self.n), API.get(model, "dsl")
+        n = getattr(backend, "n", self.n)
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
-        messages = [{"role": "user", "content": user_message(rec)}]
+        base = load_base(refine, rec["prompt"], grid_of(rec["max_edge"])) if refine else None
+        messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
         t0, cost, cold, tried, errors = time.time(), 0.0, False, 0, []
         gen = load = 0.0
         extra = {}
         if improve:
             rec["prompt"], cost = self.improve(prompt, size)
-            messages = [{"role": "user", "content": user_message(rec)}]
+            messages = [{"role": "user", "content": request_text(rec)}]
             extra = {"improved_prompt": rec["prompt"]}
         for _ in range(self.tries):
             r = backend.generate(messages, n, self.temp, self.min_p, self.max_tokens)
             cost += r.get("cost_usd", 0.0)
             cold |= r.get("cold_start", False)
             gen, load = gen + r["gen_seconds"], load + r.get("load_seconds", 0.0)
-            ran, errs = evaluate(r["texts"], rec["max_edge"], api)
+            ran, errs = evaluate(r["texts"], rec["max_edge"], base)
             tried += len(r["texts"])
             errors += errs
             if ran:
                 _, ok, text, prog, res, chk = pick(ran)
                 build = add_bed_heads(res["build"])
                 return {"ok": True, **build, "notes": notes_of(text), "program": prog, **extra,
-                        "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost)}
+                        "warnings": warning_lines(res, after=base["lines"] if base else 0),
+                        "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res,
+                                           base)}
         return {"ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:], **extra,
                 "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
 
-    def _info(self, backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost) -> dict:
+    def _info(self, backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res=None,
+              base=None) -> dict:
         blocks = build["blocks"]
         bbox = [max(b[k] for b in blocks) - min(b[k] for b in blocks) + 1 for k in range(3)] if blocks else []
         return {"size": size, "blocks": len(blocks), "bbox": bbox, "passed_filters": ok,
                 "filter_reasons": chk["reasons"], "candidates_tried": tried, "seconds": round(time.time() - t0, 1),
                 "cold_start": cold, "model_load_seconds": round(load, 1), "generate_seconds": round(gen, 1),
-                "cost_usd": round(cost, 4), "backend": backend.name, "model": model}
+                "cost_usd": round(cost, 4), "backend": backend.name, "model": model,
+                # a refinement counts the calls its new code had skipped, not the earlier program's again
+                "warnings": max(0, (res or {}).get("stats", {}).get("warnings", 0) - (base or {}).get("warnings", 0)),
+                **({"refined": True} if base else {})}
 
     def build_stream(self, prompt: str, size: str, min_interval: float = 0.4, model: str = "default",
-                     improve: bool = False):
+                     improve: bool = False, refine: dict | None = None):
         """Yield the /build/stream events (see the module docstring)."""
+        if refine:
+            model, improve = "teacher" if model == "agent" else model, False
+        if model == "agent":
+            yield from self.agent_stream(prompt, size, min_interval, improve)
+            return
         backend = self.backend_for(model)
-        n, api = getattr(backend, "n", self.n), API.get(model, "dsl")
+        n = getattr(backend, "n", self.n)
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
-        messages = [{"role": "user", "content": user_message(rec)}]
-        yield {"type": "start", "size": size, "max_edge": rec["max_edge"], "backend": backend.name}
+        grid = grid_of(rec["max_edge"])
+        base = load_base(refine, rec["prompt"], grid) if refine else None
+        messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
+        head, limit = (base["head"], base["time_limit"]) if base else ("", time_limit_of(grid))
+        yield {"type": "start", "size": size, "max_edge": rec["max_edge"], "grid": grid, "backend": backend.name}
         t0, cost, cold, tried, errors = time.time(), 0.0, False, 0, []
         gen = load = 0.0
-        sent: dict = {}  # what the client has now
+        sent: dict = dict(base["map"]) if base else {}  # what the client has now
         if improve:
             rec["prompt"], cost = self.improve(prompt, size)
-            messages = [{"role": "user", "content": user_message(rec)}]
+            messages = [{"role": "user", "content": request_text(rec)}]
             yield {"type": "prompt", "prompt": rec["prompt"]}
 
         def accept(text: str) -> bool:  # MLX: stop sampling at the first candidate that passes the filters
-            ran, _ = evaluate([text], rec["max_edge"], api)
+            ran, _ = evaluate([text], rec["max_edge"], base)
             return bool(ran and ran[0][1])
 
         announced = False
@@ -515,7 +708,7 @@ class Builder:
                 prefix, _ = runnable_prefix(text)
                 if prefix and prefix != shown and time.time() - last_exec >= min_interval:
                     last_exec, shown = time.time(), prefix
-                    res = execute(prefix, api=api)
+                    res = execute(head + prefix, size=grid, time_limit=limit)
                     if res["ok"]:
                         new = block_map(res["build"])
                         put, gone = diff(sent, new)
@@ -528,7 +721,7 @@ class Builder:
             cost += r.get("cost_usd", 0.0)
             cold |= r.get("cold_start", False)
             gen, load = gen + r.get("gen_seconds", 0.0), load + r.get("load_seconds", 0.0)
-            ran, errs = evaluate(r["texts"], rec["max_edge"], api)
+            ran, errs = evaluate(r["texts"], rec["max_edge"], base)
             tried += len(r["texts"])
             errors += errs
             if ran:
@@ -536,11 +729,137 @@ class Builder:
                 build = add_bed_heads(res["build"])
                 put, gone = diff(sent, block_map(res["build"]))
                 yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text),
-                       "program": prog, "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost)}
+                       "program": prog, "warnings": warning_lines(res, after=base["lines"] if base else 0),
+                       "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res,
+                                          base)}
                 return
+        put, gone = diff(sent, base["map"] if base else {})  # back to nothing, or to the build being refined
         yield {"type": "final", "ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:],
-               "remove": [list(p) for p in sent],
+               "set": put, "remove": gone,
                "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
+
+    def agent_stream(self, prompt: str, size: str, min_interval: float = 0.4, improve: bool = False):
+        """The review loop ("model": "agent") as /build/stream events.
+
+        Round 0 writes a program (streamed in live). Each later round shows the model a render of the current
+        build and the skipped calls, and it replies with edits (SEARCH/REPLACE blocks, apply_edits) to the
+        current program, or DONE. The current program is the model's last one with every edit applied, also
+        when it failed, so a fix is an edit too. A reply whose edits do not apply, whose program fails, or
+        that has neither, gets the error back instead of a render. The build kept is the
+        last program that ran; the final event carries "rounds" (one entry per reply, for the log) and
+        "_build" (palette + blocks, for the non-streaming endpoint). Neither is sent to the client."""
+        backend = self.backend_for("agent")
+        size = size if size in SIZES else "medium"
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
+        grid = grid_of(rec["max_edge"])
+        yield {"type": "start", "size": size, "max_edge": rec["max_edge"], "grid": grid, "backend": backend.name}
+        t0, cost, gen, tried, errors = time.time(), 0.0, 0.0, 0, []
+        sent: dict = {}
+        if improve:
+            rec["prompt"], cost = self.improve(prompt, size)
+            yield {"type": "prompt", "prompt": rec["prompt"]}
+        messages = [{"role": "user", "content": request_text(rec)}]
+        best, rounds, stamp = None, [], time.strftime("%Y%m%d-%H%M%S")
+        current = None  # the program edits apply to
+        for rnd in range(self.agent_rounds + 1):
+            shown, last_exec, last_note, r = "", 0.0, time.time(), None
+            for r in backend.stream(messages, 1, self.temp, self.min_p, self.max_tokens):
+                if r["done"]:
+                    break
+                text, ntok = r["texts"][0], r["tokens"][0]
+                prefix, _ = runnable_prefix(text)
+                # only the first program is shown while it is written: a revision would first tear the build
+                # down to its opening statements, so it is applied in one step once it is complete
+                if rnd == 0 and prefix and prefix != shown and time.time() - last_exec >= min_interval:
+                    last_exec, shown = time.time(), prefix
+                    res = execute(prefix, size=grid, time_limit=time_limit_of(grid))
+                    if res["ok"]:
+                        new = block_map(res["build"])
+                        put, gone = diff(sent, new)
+                        if put or gone:
+                            sent, last_note = new, time.time()
+                            yield {"type": "blocks", "set": put, "remove": gone, "tokens": ntok}
+                if time.time() - last_note >= 3:
+                    last_note = time.time()
+                    yield {"type": "progress", "tokens": ntok}
+            cost, gen = cost + r.get("cost_usd", 0.0), gen + r.get("gen_seconds", 0.0)
+            text = r["texts"][0]
+            messages.append({"role": "assistant", "content": r.get("content") or text})
+            last, edits, problem = rnd == self.agent_rounds, parse_edits(text) if current else [], None
+            if edits:
+                prog, problem = apply_edits(current, edits)
+            else:
+                prog = extract_program(text)  # the first program (or, against the instructions, a full rewrite)
+            entry = {"round": rnd, "program": prog, "ok": False, **({"edits": len(edits)} if edits else {})}
+            rounds.append(entry)
+            current = prog or current
+            if problem:
+                entry["error"] = {"type": "EditError", "message": problem}
+                errors.append(f"EditError: {problem}"[:200])
+                feedback = f"{problem} {EDIT_HELP}"
+            elif prog is None:
+                if best is not None:  # DONE: the model is satisfied with the current build
+                    entry["done"] = True
+                    yield {"type": "note", "text": "The model is satisfied with the build."}
+                    break
+                feedback = "Your reply had no ```python code block. Reply with the complete program in one ```python block."
+                errors.append("NoCode: no code block")
+            else:
+                tried += 1
+                res = execute(prog, size=grid, time_limit=time_limit_of(grid))
+                entry["warnings"] = warning_lines(res)
+                if not res["ok"]:
+                    entry["error"] = res["error"]
+                    errors.append(f"{res['error']['type']}: {res['error']['message']}"[:200])
+                    where = f" on line {res['error']['line']}" if res["error"].get("line") else ""
+                    feedback = (f"The program failed: {res['error']['type']}{where}: {res['error']['message']}\n"
+                                f"Fix it. {EDIT_HELP}")
+                    if best is not None and not last:
+                        yield {"type": "note", "text": f"The revision failed ({res['error']['type']}); asking for a fix."}
+                elif not res["build"]["blocks"]:
+                    errors.append(empty_message(res)[:200])
+                    feedback = f"{empty_message(res)}. Fix it. {EDIT_HELP}"
+                else:
+                    chk = check_build(res["build"], rec["max_edge"], res["stats"].get("clipped", 0))
+                    best, entry["ok"] = (text, prog, res, chk), True
+                    put, gone = diff(sent, block_map(res["build"]))
+                    if put or gone:
+                        sent = block_map(res["build"])
+                        yield {"type": "blocks", "set": put, "remove": gone, "tokens": r["tokens"][0]}
+                    if last:
+                        break
+                    yield {"type": "note", "text": f"Review {rnd + 1} of {self.agent_rounds}: the model is looking at "
+                                                   f"renders of the build."}
+                    keep = BUILD_LOG.parent / "renders" / f"{stamp}-round{rnd}.png"
+                    image = self.renderer(add_bed_heads(res["build"]), keep)
+                    entry["render"] = str(keep)
+                    notes = warning_lines(res)
+                    told = ["These are renders of the build your program produced: four corner views and a top-down view."]
+                    if notes:
+                        told.append("Calls that were skipped as invalid:\n" + "\n".join(f"- {n}" for n in notes))
+                    if chk["reasons"]:
+                        told.append("Automatic checks flagged: " + "; ".join(chk["reasons"]) + ".")
+                    told.append("Name the two or three weakest things you see, then fix them with edit blocks. Change "
+                                "only the lines that need it; do not resend the program." if rnd == 0 else
+                                "Reply with more edit blocks, or exactly DONE.")
+                    feedback = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                             "data": base64.standard_b64encode(image).decode()}},
+                                {"type": "text", "text": "\n\n".join(told)}]
+            if last:
+                break
+            messages.append({"role": "user", "content": feedback})
+        if best is None:
+            yield {"type": "final", "ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:],
+                   "remove": [list(p) for p in sent], "rounds": rounds,
+                   "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
+            return
+        text, prog, res, chk = best
+        build = add_bed_heads(res["build"])
+        put, gone = diff(sent, block_map(res["build"]))  # back to the kept build if a later revision failed
+        info = self._info(backend, "agent", size, build, chk["pass"], chk, tried, t0, False, 0.0, gen, cost, res)
+        info["rounds"] = len(rounds)
+        yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text), "program": prog,
+               "warnings": warning_lines(res), "info": info, "rounds": rounds, "_build": build}
 
 
 def make_handler(builder: Builder):
@@ -567,19 +886,19 @@ def make_handler(builder: Builder):
             self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
 
-        def _stream(self, prompt: str, size: str, model: str, improve: bool) -> None:
+        def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             improved = None
             try:
-                for ev in builder.build_stream(prompt, size, model=model, improve=improve):
-                    self._chunk(ev)
+                for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine):
+                    self._chunk({k: v for k, v in ev.items() if k not in ("_build", "rounds")})
                     if ev["type"] == "prompt":
                         improved = ev["prompt"]
                     if ev["type"] == "final":
-                        log_build(prompt, size, model, ev, improved)
+                        log_build(prompt, size, model, ev, improved, refine)
                         print(f"[stream] -> ok={ev['ok']} {json.dumps(ev.get('info'))}", flush=True)
             except (BrokenPipeError, ConnectionResetError):
                 print("[stream] client went away", flush=True)
@@ -625,12 +944,19 @@ def make_handler(builder: Builder):
                 if model not in MODELS:
                     return self._send(400, {"ok": False, "error": f"unknown model {model!r}: use one of {', '.join(MODELS)}"})
                 improve = bool(req.get("improve"))
+                refine = req.get("refine")
+                if refine is not None:
+                    if not isinstance(refine, dict) or not str(refine.get("program") or "").strip():
+                        return self._send(400, {"ok": False, "error": '"refine" needs the "program" of the build to refine'})
+                    refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
                 print(f"[build{'/stream' if path.endswith('stream') else ''}] {size}, {model} model"
-                      f"{', improved prompt' if improve else ''}: {prompt}", flush=True)
+                      f"{', improved prompt' if improve and not refine else ''}"
+                      f"{', refining ' + repr(refine['prompt']) if refine else ''}: {prompt}", flush=True)
                 if path == "/build/stream":
-                    return self._stream(prompt[:1000], size, model, improve)
-                out = builder.build(prompt[:1000], size, model, improve)
-                log_build(prompt[:1000], size, model, out, out.get("improved_prompt"))
+                    return self._stream(prompt[:1000], size, model, improve, refine)
+                out = builder.build(prompt[:1000], size, model, improve, refine)
+                log_build(prompt[:1000], size, model, out, out.get("improved_prompt"), refine)
+                out.pop("rounds", None)
                 print(f"[build] -> ok={out['ok']} {json.dumps(out.get('info'))}", flush=True)
                 self._send(200, out)
             except Exception as e:  # report to the player instead of dropping the connection
@@ -649,7 +975,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--backend", choices=["modal", "mlx"], default="modal")
     ap.add_argument("--mlx-model", help="local MLX model dir (for --backend mlx)")
-    ap.add_argument("--n", type=int, default=3, help="candidates sampled per batch (in parallel)")
+    ap.add_argument("--n", type=int, default=1,
+                    help="candidates sampled per try (in parallel; with more than one, the first that passes "
+                         "the filters wins and a streamed build can be swapped for another at the end)")
     ap.add_argument("--tries", type=int, default=2, help="batches before giving up")
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.05)
@@ -657,9 +985,11 @@ def main() -> None:
     ap.add_argument("--gpu-max-idle", type=float, default=30,
                     help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
     ap.add_argument("--teacher-model", default="claude-opus-5-5",
-                    help='Claude model for "model": "teacher" and "mcbench" requests and for "improve": true')
-    ap.add_argument("--teacher-effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"],
+                    help='Claude model for "model": "teacher" requests and for "improve": true')
+    ap.add_argument("--teacher-effort", default="low", choices=["low", "medium", "high", "xhigh", "max"],
                     help="how much the teacher thinks before writing: higher is slower to the first block")
+    ap.add_argument("--agent-rounds", type=int, default=2,
+                    help='"model": "agent": how many times the model may revise its build after seeing renders')
     args = ap.parse_args()
 
     if args.backend == "mlx":
@@ -670,9 +1000,10 @@ def main() -> None:
         backend = ModalBackend()
     builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens, args.gpu_max_idle * 60,
                       models={"teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
-                              "mcbench": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
-                                                               system=MCBENCH_SYSTEM)},
-                      improver=PromptImprover(args.teacher_model))
+                              "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
+                                                             system=AGENT_SYSTEM)},
+                      improver=PromptImprover(args.teacher_model), agent_rounds=args.agent_rounds,
+                      renderer=render_sheet)
     if backend.name == "modal":  # a kept-on GPU from before a restart would have no watchdog: reset it
         builder.set_gpu(False)
         threading.Thread(target=builder.watchdog, daemon=True).start()

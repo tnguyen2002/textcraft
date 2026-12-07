@@ -9,13 +9,22 @@ from judge.degrade import DEGRADATIONS, LEVELS, flatten, holes, junk, materials,
 @pytest.fixture
 def house():
     g = Grid(64)
-    g.fill(20, 0, 20, 30, 0, 28, "cobblestone")
-    g.walls(20, 1, 20, 30, 5, 28, "oak_planks")
-    g.fill(20, 1, 20, 20, 5, 20, "spruce_log")
-    g.place(25, 1, 20, "oak_door", facing="south")
-    g.fill(22, 3, 20, 23, 3, 20, "glass_pane")
-    g.place(24, 1, 19, "lantern")
-    g.roof_gable(20, 20, 30, 28, 6, "spruce_stairs", overhang=1, gable="oak_planks")
+    g.safeFill(20, 0, 20, 30, 0, 28, "cobblestone")
+    for x in (20, 30):
+        g.safeFill(x, 1, 20, x, 5, 28, "oak_planks")
+    for z in (20, 28):
+        g.safeFill(20, 1, z, 30, 5, z, "oak_planks")
+    g.safeFill(20, 1, 20, 20, 5, 20, "spruce_log")
+    g.safeFill(25, 1, 20, 25, 2, 20, "air")
+    g.safeSetBlock(25, 1, 20, "oak_door", {"blockStates": {"facing": "south"}})
+    g.safeFill(22, 3, 20, 23, 3, 20, "glass_pane")
+    g.safeSetBlock(24, 1, 19, "lantern")
+    for i in range(5):                                  # gable roof with a 1-block overhang, planks in the ends
+        g.safeFill(19, 6 + i, 19 + i, 31, 6 + i, 19 + i, "spruce_stairs", {"blockStates": {"facing": "south"}})
+        g.safeFill(19, 6 + i, 29 - i, 31, 6 + i, 29 - i, "spruce_stairs", {"blockStates": {"facing": "north"}})
+        for x in (20, 30):
+            g.safeFill(x, 6 + i, 20 + i, x, 6 + i, 28 - i, "oak_planks", {"mode": "keep"})
+    g.safeFill(19, 11, 24, 31, 11, 24, "spruce_slab")
     g.finalize()
     return g.to_build()
 

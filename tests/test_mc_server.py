@@ -4,14 +4,14 @@ from mc.server import Builder, add_bed_heads
 
 GOOD = """Plan: a hut.
 ```python
-fill(0, 0, 0, 6, 0, 6, "cobblestone")
-walls(0, 1, 0, 6, 3, 6, "oak_planks")
-fill(0, 4, 0, 6, 4, 6, "spruce_slab")
-clear(3, 1, 0, 3, 2, 0)
-place(3, 1, 0, "oak_door", facing="south")
-place(2, 1, 2, "red_bed", facing="south")
+safeFill(0, 0, 0, 6, 0, 6, "cobblestone")
+safeFill(0, 1, 0, 6, 3, 6, "oak_planks", {"mode": "hollow"})
+safeFill(0, 4, 0, 6, 4, 6, "spruce_slab")
+safeFill(3, 1, 0, 3, 2, 0, "air")
+safeSetBlock(3, 1, 0, "oak_door", {"blockStates": {"facing": "south"}})
+safeSetBlock(2, 2, 2, "red_bed", {"blockStates": {"facing": "south"}})
 ```"""
-BROKEN = "```python\nfill(0, 0, 0)\n```"
+BROKEN = "```python\nsafeFill(0, 0, 0)\n```"
 
 
 class Fake:
@@ -23,6 +23,7 @@ class Fake:
     def generate(self, messages, n, temp, min_p, max_tokens):
         self.calls += 1
         assert "Build request: a hut" in messages[0]["content"] and "maximum edge 16" in messages[0]["content"]
+        assert len(messages) == 1  # the backend adds the system prompt (mc.server.with_system / ClaudeBackend)
         return {"texts": self.texts[:n], "gen_seconds": 1.0, "cost_usd": 0.001}
 
 
@@ -57,10 +58,10 @@ class FakeStream(Fake):
 def test_runnable_prefix():
     from mc.server import runnable_prefix
     assert runnable_prefix("notes only") == (None, False)
-    code, done = runnable_prefix("Plan\n```python\nfill(0,0,0,1,0,1,'stone')\nfor i in range(3):\n    place(i,1,0,'stone')\npla")
-    assert not done and code.strip() == "fill(0,0,0,1,0,1,'stone')"  # the loop may still grow
-    code, done = runnable_prefix("```python\na = 1\nfor i in range(3):\n    place(i,1,0,'stone')\nb = 2\nc")
-    assert code.endswith("place(i,1,0,'stone')\n") and not done
+    code, done = runnable_prefix("Plan\n```python\nsafeFill(0,0,0,1,0,1,'stone')\nfor i in range(3):\n    safeSetBlock(i,1,0,'stone')\npla")
+    assert not done and code.strip() == "safeFill(0,0,0,1,0,1,'stone')"  # the loop may still grow
+    code, done = runnable_prefix("```python\na = 1\nfor i in range(3):\n    safeSetBlock(i,1,0,'stone')\nb = 2\nc")
+    assert code.endswith("safeSetBlock(i,1,0,'stone')\n") and not done
     assert runnable_prefix("```python\nx = 1\n```")[1]
 
 
@@ -105,28 +106,6 @@ def test_teacher_stream_does_not_announce_a_gpu():
     assert all(e["type"] != "ready" for e in events)
 
 
-MCBENCH = """```python
-safeFill(0, 0, 0, 6, 0, 6, "cobblestone")
-safeFill(0, 1, 0, 6, 3, 6, "oak_planks", {"mode": "hollow"})
-safeFill(0, 4, 0, 6, 4, 6, "spruce_slab")
-safeFill(3, 1, 0, 3, 2, 0, "air")
-safeSetBlock(3, 1, 0, "oak_door", {"blockStates": {"facing": "south"}})
-```"""
-
-
-def test_mcbench_model_runs_programs_with_the_two_functions_only():
-    def builder(texts):
-        return Builder(Fake([BROKEN]), n=3, tries=1, temp=1, min_p=0.05, max_tokens=10,
-                       models={"mcbench": lambda: FakeStream(texts), "teacher": lambda: Fake(texts)})
-    out = builder([MCBENCH]).build("a hut", "small", model="mcbench")
-    assert out["ok"] and out["info"]["model"] == "mcbench"
-    assert "oak_door[facing=south,half=upper]" in out["palette"]
-    assert not builder([GOOD]).build("a hut", "small", model="mcbench")["ok"]      # DSL functions do not exist there
-    assert not builder([MCBENCH]).build("a hut", "small", model="teacher")["ok"]   # and the two are not in the DSL
-    events = list(builder([MCBENCH]).build_stream("a hut", "small", min_interval=0, model="mcbench"))
-    assert events[-1]["ok"] and events[-1]["info"]["blocks"] == out["info"]["blocks"]
-
-
 def test_improve_builds_from_the_rewritten_prompt():
     class Sees(FakeStream):
         def generate(self, messages, n, temp, min_p, max_tokens):
@@ -148,3 +127,243 @@ def test_improve_builds_from_the_rewritten_prompt():
     assert events[1] == {"type": "prompt", "prompt": "a hut with a red bed"} and events[-1]["ok"]
     plain = Builder(Fake([GOOD]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10, improver=improver)
     assert "improved_prompt" not in plain.build("a hut", "small")
+
+
+def test_xlarge_runs_on_a_128_grid_and_says_so():
+    far = "```python\nsafeFill(20, 0, 20, 110, 0, 110, 'stone')\nsafeFill(60, 1, 60, 70, 100, 70, 'oak_planks')\n```"
+
+    class Sees(FakeStream):
+        def stream(self, messages, n, temp, min_p, max_tokens, accept=None):
+            text = messages[0]["content"]
+            assert "maximum edge 128" in text and "SIZE = 128" in text and "x = 64, z = 64" in text
+            yield from super().stream(messages, n, temp, min_p, max_tokens)
+
+    events = list(Builder(Sees([far]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10)
+                  .build_stream("a tower", "xlarge", min_interval=0))
+    assert events[0]["grid"] == 128 and events[0]["max_edge"] == 128
+    assert events[-1]["ok"] and events[-1]["info"]["bbox"] == [91, 101, 91]
+    large = list(Builder(FakeStream([far]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10)
+                 .build_stream("a tower", "large", min_interval=0))
+    assert large[0]["grid"] == 64 and large[-1]["info"]["bbox"] == [44, 64, 44]   # clipped by the 64 grid
+
+
+BETTER = GOOD.replace('"spruce_slab")', '"spruce_slab")\nsafeFill(2, 5, 2, 4, 5, 4, "spruce_slab")\nsafeSetBlock(9, 9, 9, "not_a_block")')
+
+
+class Scripted:
+    """A fake Claude for the agent loop: replies in order and records the conversations it was given."""
+    name, n = "claude", 1
+
+    def __init__(self, replies):
+        self.replies, self.seen = list(replies), []
+
+    def stream(self, messages, n, temp, min_p, max_tokens, accept=None):
+        self.seen.append([dict(m) for m in messages])
+        text = self.replies[len(self.seen) - 1]
+        for k in range(0, len(text), 9):
+            yield {"texts": [text[:k]], "tokens": [k], "stream_index": 0, "done": False}
+        yield {"texts": [text], "tokens": [len(text)], "stream_index": 0, "done": True, "gen_seconds": 1.0,
+               "cost_usd": 0.01, "content": [{"type": "text", "text": text}]}
+
+
+def agent(replies, rounds=2):
+    fake, renders = Scripted(replies), []
+
+    def renderer(build, keep):
+        renders.append((len(build["blocks"]), keep.name))
+        return b"png"
+
+    b = Builder(Fake([BROKEN]), n=3, tries=1, temp=1, min_p=0.05, max_tokens=10, models={"agent": lambda: fake},
+                agent_rounds=rounds, renderer=renderer)
+    return b, fake, renders
+
+
+def replay(events):
+    have = {}
+    for e in events:
+        for x, y, z in e.get("remove", []):
+            have.pop((x, y, z))
+        for x, y, z, st in e.get("set", []):
+            have[(x, y, z)] = st
+    return have
+
+
+def test_agent_reviews_renders_and_keeps_the_revision():
+    b, fake, renders = agent([GOOD, BETTER, "DONE"])
+    events = list(b.build_stream("a hut", "small", min_interval=0, model="agent"))
+    final = events[-1]
+    assert final["ok"] and final["info"]["model"] == "agent" and final["info"]["rounds"] == 3
+    assert final["info"]["blocks"] == len(replay(events)) and "safeFill(2, 5, 2" in final["program"]
+    assert final["warnings"][0].startswith("line 5: unknown block 'not_a_block'") and final["info"]["warnings"] == 1
+    assert [e["text"][:11] for e in events if e["type"] == "note"] == ["Review 1 of", "Review 2 of", "The model i"]
+    assert len(renders) == 2 and renders[0][0] < renders[1][0]                    # it saw the first build, then the revision
+    review = fake.seen[1][-1]["content"]                                          # the user turn after the first program
+    assert review[0]["type"] == "image" and "four corner views" in review[1]["text"]
+    assert "not_a_block" in fake.seen[2][-1]["content"][1]["text"]                # skipped calls are reported back
+    assert [m["role"] for m in fake.seen[2]] == ["user", "assistant", "user", "assistant", "user"]
+    assert [r["ok"] for r in final["rounds"]] == [True, True, False] and final["rounds"][2]["done"]
+    plain = agent([GOOD, BETTER, "DONE"])[0].build("a hut", "small", model="agent")
+    assert plain["ok"] and len(plain["blocks"]) == final["info"]["blocks"] and "_build" not in plain
+
+
+def test_agent_gets_errors_back_and_keeps_the_last_build_that_ran():
+    b, fake, renders = agent([BROKEN, GOOD, BROKEN], rounds=2)
+    events = list(b.build_stream("a hut", "small", min_interval=0, model="agent"))
+    assert events[-1]["ok"] and "red_bed" in events[-1]["program"] and len(renders) == 1   # only the build that ran, and not on the last round
+    assert "The program failed: TypeError" in fake.seen[1][-1]["content"]
+    assert [r["ok"] for r in events[-1]["rounds"]] == [False, True, False]
+    failed = list(agent([BROKEN, "no code", BROKEN])[0].build_stream("a hut", "small", min_interval=0, model="agent"))
+    assert not failed[-1]["ok"] and failed[-1]["remove"] == []
+
+
+def test_a_program_that_places_nothing_is_a_failure():
+    nothing = "```python\nsafeSetBlock(0, 0, 0, 'not_a_block')\n```"
+    out = Builder(Fake([nothing]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10).build("a hut", "small")
+    assert not out["ok"] and "placed no blocks" in out["errors"][0] and "not_a_block" in out["errors"][0]
+
+
+CHIMNEY = "A chimney.\n```python\nsafeFill(5, 5, 5, 5, 7, 5, 'bricks')\nsafeSetBlock(9, 9, 9, 'not_a_block')\n```"
+NO_BED = "```python\nsafeFill(2, 2, 2, 2, 2, 3, 'air')\n```"
+
+
+class Refiner(FakeStream):
+    """Records the user turn of each request."""
+
+    def __init__(self, texts):
+        super().__init__(texts)
+        self.seen = []
+
+    def generate(self, messages, n, temp, min_p, max_tokens):
+        self.seen.append(messages[0]["content"])
+        return super().generate(messages, n, temp, min_p, max_tokens)
+
+    def stream(self, messages, n, temp, min_p, max_tokens, accept=None):
+        self.seen.append(messages[0]["content"])
+        yield from super().stream(messages, n, temp, min_p, max_tokens)
+
+
+def builder_of(fake, **kw):
+    return Builder(fake, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10, **kw)
+
+
+def test_refine_runs_new_code_on_top_of_the_earlier_program():
+    first = builder_of(Fake([GOOD])).build("a hut", "small")
+    fake = Refiner([CHIMNEY])
+    out = builder_of(fake).build("add a chimney", "small", refine={"program": first["program"], "prompt": "a hut"})
+    said = fake.seen[0]
+    assert "Build request: a hut" in said and first["program"] in said and "change to it: add a chimney" in said
+    assert out["ok"] and out["program"].startswith(first["program"]) and out["info"]["refined"]
+    assert "# Refinement: add a chimney\nsafeFill(5, 5, 5" in out["program"]
+    want = {(x, y, z): first["palette"][i] for x, y, z, i in first["blocks"]}
+    want.update({(5, y, 5): "bricks" for y in (5, 6, 7)})
+    assert {(x, y, z): out["palette"][i] for x, y, z, i in out["blocks"]} == want
+    assert out["info"]["warnings"] == 1 and "not_a_block" in out["warnings"][0]
+
+
+def test_refine_again_builds_on_the_refined_program_and_can_remove_blocks():
+    b = builder_of(Fake([GOOD]))
+    first = b.build("a hut", "small")
+    second = builder_of(Refiner([CHIMNEY])).build("add a chimney", "small",
+                                                  refine={"program": first["program"], "prompt": "a hut"})
+    fake = Refiner([NO_BED])
+    third = builder_of(fake).build("no bed", "small", refine={"program": second["program"], "prompt": "a hut"})
+    assert "# Refinement: add a chimney" in fake.seen[0]            # the model sees the earlier refinement's code
+    states = {third["palette"][i] for *_, i in third["blocks"]}
+    assert third["ok"] and "bricks" in states and not any("red_bed" in s for s in states)
+    assert third["info"]["warnings"] == 0 and third["warnings"] == []  # the chimney's skipped call is not new
+    assert third["program"].count("# Refinement:") == 2
+
+
+def test_refine_stream_sends_only_the_change():
+    first = builder_of(Fake([GOOD])).build("a hut", "small")
+    have = {(x, y, z): first["palette"][i] for x, y, z, i in first["blocks"]}
+    refine = {"program": first["program"], "prompt": "a hut"}
+    events = list(builder_of(Refiner([NO_BED])).build_stream("no bed", "small", min_interval=0, refine=refine))
+    assert events[-1]["ok"] and sum(len(e.get("set", [])) for e in events) == 0
+    assert sorted(p for e in events for p in e.get("remove", [])) == [[2, 2, 2], [2, 2, 3]]   # the bed and its head
+    events = list(builder_of(Refiner([CHIMNEY])).build_stream("add a chimney", "small", min_interval=0, refine=refine))
+    for e in events:
+        for x, y, z, st in e.get("set", []):
+            have[(x, y, z)] = st
+    full = builder_of(Fake([GOOD.rstrip("`") + "safeFill(5, 5, 5, 5, 7, 5, 'bricks')\n```"]))
+    want = full.build("a hut", "small")
+    assert have == {(x, y, z): want["palette"][i] for x, y, z, i in want["blocks"]}
+    assert sum(len(e.get("set", [])) for e in events) == 3
+
+
+def test_refine_that_fails_or_changes_nothing_leaves_the_build():
+    first = builder_of(Fake([GOOD])).build("a hut", "small")
+    refine = {"program": first["program"], "prompt": "a hut"}
+    same = "```python\nsafeFill(0, 0, 0, 6, 0, 6, 'cobblestone')\n```"
+    out = builder_of(Fake([same])).build("a floor", "small", refine=refine)
+    assert not out["ok"] and "NoChange" in out["errors"][0]
+    half = "```python\nsafeFill(5, 5, 5, 5, 7, 5, 'bricks')\npad = 1\nsafeFill(0, 0, 0)\n```"    # streams a chimney, then fails
+    events = list(builder_of(FakeStream([half])).build_stream("add a chimney", "small", min_interval=0, refine=refine))
+    assert not events[-1]["ok"] and any(e.get("set") for e in events[:-1])
+    assert events[-1]["set"] == [] and sorted(events[-1]["remove"]) == [[5, 5, 5], [5, 6, 5], [5, 7, 5]]
+    try:
+        builder_of(Fake([CHIMNEY])).build("x", "small", refine={"program": "safeFill(0, 0, 0)", "prompt": "a hut"})
+        assert False
+    except RuntimeError as e:
+        assert "does not run" in str(e)
+
+
+def test_refine_of_an_agent_build_is_one_teacher_pass():
+    first = builder_of(Fake([GOOD])).build("a hut", "small")
+    teacher = Refiner([CHIMNEY])
+    teacher.name, teacher.n = "claude", 1
+    b = builder_of(Fake([BROKEN]), models={"teacher": lambda: teacher})
+    out = b.build("add a chimney", "small", model="agent", improve=True,
+                  refine={"program": first["program"], "prompt": "a hut"})
+    assert out["ok"] and out["info"]["model"] == "teacher" and "improved_prompt" not in out
+
+
+EDIT = """The roof is flat and bare.
+<<<<<<< SEARCH
+safeFill(0, 4, 0, 6, 4, 6, "spruce_slab")
+=======
+safeFill(0, 4, 0, 6, 4, 6, "spruce_planks")
+safeFill(1, 5, 1, 5, 5, 5, "spruce_slab")
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+=======
+safeSetBlock(3, 6, 3, "lantern")
+>>>>>>> REPLACE
+"""
+MISS = "<<<<<<< SEARCH\nsafeFill(9, 9, 9)\n=======\npass\n>>>>>>> REPLACE"
+
+
+def test_agent_revises_with_edits_not_a_rewrite():
+    from mc.server import AGENT_SYSTEM, apply_edits, parse_edits
+    assert "<<<<<<< SEARCH" in AGENT_SYSTEM and "What good builds have" in AGENT_SYSTEM
+    b, fake, renders = agent([GOOD, EDIT, "DONE"])
+    events = list(b.build_stream("a hut", "small", min_interval=0, model="agent"))
+    final, prog = events[-1], events[-1]["program"]
+    assert final["ok"] and final["rounds"][1]["edits"] == 2 and final["rounds"][1]["ok"]
+    assert '"spruce_planks")\nsafeFill(1, 5, 1, 5, 5, 5' in prog and prog.rstrip().endswith('"lantern")')
+    assert 'safeFill(0, 0, 0, 6, 0, 6, "cobblestone")' in prog and "red_bed" in prog      # untouched lines stay
+    assert final["info"]["blocks"] == len(replay(events)) and "edit blocks" in fake.seen[1][-1]["content"][1]["text"]
+    two = "a = 1\nb = 1\na = 1\n"
+    assert apply_edits(two, [("a = 1", "a = 2")])[0] is None and "2 places" in apply_edits(two, [("a = 1", "a = 2")])[1]
+    assert apply_edits(two, [("b = 1\na = 1", "c = 3")])[0] == "a = 1\nc = 3\n"
+    assert apply_edits("if x:\n    y = 1   \n", parse_edits("<<<<<<< SEARCH\n    y = 1\n=======\n>>>>>>> REPLACE"))[0] == "if x:\n"
+
+
+def test_agent_edit_that_does_not_apply_or_breaks_the_program_is_sent_back():
+    b, fake, renders = agent([GOOD, MISS, EDIT], rounds=2)
+    events = list(b.build_stream("a hut", "small", min_interval=0, model="agent"))
+    assert events[-1]["ok"] and "lantern" in events[-1]["program"] and len(renders) == 1
+    assert "Edit 1 could not be applied" in fake.seen[2][-1]["content"]
+    assert events[-1]["rounds"][1]["error"]["type"] == "EditError"
+    fix = "<<<<<<< SEARCH\nsafeFill(0, 0, 0)\n=======\nsafeFill(0, 0, 0, 3, 0, 3, 'stone')\nsafeFill(0, 1, 0, 3, 3, 3, 'oak_planks')\nsafeFill(0, 4, 0, 3, 4, 3, 'oak_slab')\n>>>>>>> REPLACE"
+    b, fake, _ = agent([BROKEN, fix], rounds=1)                                    # a failed first program is fixed by an edit
+    out = list(b.build_stream("a hut", "small", min_interval=0, model="agent"))[-1]
+    assert out["ok"] and out["program"].startswith("safeFill(0, 0, 0, 3, 0, 3") and "Fix it. Reply with edit blocks" in fake.seen[1][-1]["content"]
+
+
+def test_a_malformed_edit_block_is_rejected_not_pasted_into_the_program():
+    from mc.server import apply_edits, parse_edits
+    bad = "<<<<<<< SEARCH\na = 1\n=======\na = 2\n=======\nb = 1\n>>>>>>> REPLACE"
+    out, why = apply_edits("a = 1\nb = 1\n", parse_edits(bad))
+    assert out is None and "malformed" in why

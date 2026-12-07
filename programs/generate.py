@@ -11,6 +11,8 @@ Usage:
     uv run python -m programs.generate --model deepseek/deepseek-v4.1-flash-1017 \\
         --n 100 --out data/programs/teacher_deepseek-v4.1-flash.jsonl
     uv run python -m programs.generate --n 3 --dry-run     # print one request, no API call
+    uv run python -m programs.generate --model claude-opus-5-5 --effort low --batch --n 10000 \\
+        --prompts data/prompts/v2/train.jsonl --out data/programs/opus_low_v2.jsonl   # half price, resumable
 """
 
 from __future__ import annotations
@@ -30,19 +32,31 @@ from dsl import execute
 
 SPEC = (Path(__file__).resolve().parent.parent / "dsl" / "spec.md").read_text()
 
-SYSTEM = f"""You are an expert Minecraft builder. You turn a player's build request into a short Python program in the building DSL documented below. The program is executed to produce the build, which is then rendered and judged on:
+SYSTEM = f"""You are an expert Minecraft builder. You turn a player's build request into a short Python program in the building DSL documented below. The program is executed to produce the build, which is then placed in the game, rendered and judged on:
 1. Prompt adherence: the right structure, features, materials, colors and counts.
-2. Structural coherence: it looks like a real, sturdy build. Everything connects to the ground or to the structure, proportions are sensible, and enclosed spaces are enclosed.
-3. Detail and craft: depth in walls (not flat planes), varied but harmonious materials, stairs/slabs/fences/trapdoors used for shape and trim, windows, doors, lighting.
-4. Aesthetics.
+2. Function: whatever the request says should work does work in the game. A piston door opens and closes, a lamp answers its switch, a trap fires, a farm runs. A mechanism that looks right and does nothing fails the request.
+3. Structural coherence: it looks like a real, sturdy build. Everything connects to the ground or to the structure, proportions are sensible, and enclosed spaces are enclosed.
+4. Detail and craft: depth in walls (not flat planes), varied but harmonious materials, stairs/slabs/fences/trapdoors used for shape and trim, windows, doors, lighting.
+5. Aesthetics.
+
+Weigh these by the request. For a building, a statue or a landscape there is nothing to operate, and looks carry it. For a request that names a mechanism (redstone, pistons, a working door, trap, farm, lift or light switch), function comes first and looks second, and both still count: a working machine in a bare box is half a build, and a handsome shell around a dead circuit is none.
 
 Rules:
 - The whole build must fit inside the size limit given with the request (its maximum edge, in blocks, on every axis). Use most of that space for large requests; keep small requests small.
 - Center the footprint near x = 32, z = 32, and start at y = 0 (y = 0 is the first layer above the ground). Nothing should float: every part should rest on the ground or attach to the structure.
-- Use only functions, blocks and block states from the reference. Prefer loops and helper functions over long lists of place() calls.
-- Keep the program under ~200 lines.
+- Use only functions, blocks and block states from the reference. Prefer loops and helper functions over long lists of safeSetBlock() calls.
+- When the request names a mechanism, build it first and by the Redstone section of the reference: lay out the parts, trace the power from the source to every powered part, and only then add the casing. Scale the casing to the machine: enough to look finished and to hide the wiring, never so much that it crowds, covers or breaks the moving parts, and leave the lever, button or plate where the player can reach it. Do not spend most of the program on scenery around a small machine. Blocks that are part of the mechanism are chosen for function; the texture rule below is for the casing.
+- No flat, untextured walls. Any wall or other large face more than about 5 blocks across must not be a single block type in a single plane: mix in two or three related blocks (for example stone_bricks with cracked_stone_bricks, mossy_stone_bricks and andesite, picked with a seeded random), and break the plane with depth: windows and doors set one block in, pillars or buttresses standing one block proud, a plinth at the base, a trim band or cornice at the top.
+- Keep the program under ~300 lines.
 
-Reply with brief notes on your plan (a few lines at most), then the complete program in a single ```python code block. Nothing after the code block.
+Reply with a plan, then the complete program in a single ```python code block. Nothing after the code block.
+
+The plan is what you settle before writing code. Keep it under about 150 words, as these plain lines in this order, each one specific to this request (names, numbers and coordinates, not general advice):
+Parts: the main parts of the build, most important first.
+Layout: the footprint and height, and where each part sits (x, y, z ranges or centre and size).
+Palette: the main blocks and what each is used for.
+Details: the few touches that will make it read well (depth, trim, texture, lighting, surroundings).
+Mechanism: only when the request names one: the parts and the power path from the source to each powered part.
 
 {SPEC}"""
 
@@ -134,10 +148,36 @@ class OpenRouterBackend:
                      provider=getattr(resp, "provider", None))
 
 
+class AnthropicBackend:
+    """Claude through the Anthropic API (mc.server.ClaudeBackend: same system prompt, effort, prompt caching)."""
+
+    def __init__(self, model: str, effort: str) -> None:
+        import anthropic
+
+        from mc.server import ClaudeBackend  # imported here: mc.server imports this module
+
+        self.backend, self.model = ClaudeBackend(model, effort), model
+        self.retryable = (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError)
+        self.fatal = (anthropic.BadRequestError, anthropic.AuthenticationError, anthropic.PermissionDeniedError,
+                      anthropic.NotFoundError)
+
+    async def call(self, messages: list[dict]) -> Reply:
+        r = await asyncio.to_thread(self.backend.generate, messages, 1, 1.0, 0.05, 0)
+        text = r["texts"][0]
+        usage = {"input": None, "output": r["tokens"][0], "reasoning": None}  # thinking is inside "output"
+        return Reply(text, usage, r["cost_usd"], self.model, "end_turn",
+                     {"role": "assistant", "content": r.get("content") or text})
+
+
 # --- generation -----------------------------------------------------------------------------------------
+EXEC = asyncio.Semaphore(4)  # sandboxes at once: more than the machine has cores for makes good programs time out
+
 
 async def generate_one(backend, rec: dict, args) -> tuple[dict, float]:
-    messages = [{"role": "user", "content": user_message(rec)}]
+    from mc.server import grid_of, request_text, time_limit_of  # imported here: mc.server imports this module
+
+    grid = grid_of(rec["max_edge"])
+    messages = [{"role": "user", "content": request_text(rec)}]
     attempts, total_cost = [], 0.0
     t0 = time.time()
     for _ in range(args.repair + 1):
@@ -153,7 +193,11 @@ async def generate_one(backend, rec: dict, args) -> tuple[dict, float]:
             result = {"ok": False, "stats": {},
                       "error": {"type": "NoCode", "message": "no ```python block in reply", "line": None}}
         else:
-            result = await asyncio.to_thread(execute, program)
+            async with EXEC:
+                result = await asyncio.to_thread(execute, program, size=grid, time_limit=time_limit_of(grid))
+            if result["ok"] and not result["build"]["blocks"]:
+                result = {**result, "ok": False,
+                          "error": {"type": "Empty", "message": "the program placed no blocks", "line": None}}
         attempts.append({**base, "program": program, "error": result["error"], "stats": result["stats"]})
         if result["ok"]:
             return ({**rec, "ok": True, "teacher": args.model, "program": program, "attempts": attempts,
@@ -163,8 +207,166 @@ async def generate_one(backend, rec: dict, args) -> tuple[dict, float]:
              "attempts": attempts, "build": None, "seconds": round(time.time() - t0, 1)}, total_cost)
 
 
+# --- batch inference (Claude only) ------------------------------------------------------------------------
+# The Message Batches API runs the same requests asynchronously at half price. One request per prompt, no
+# repair turn. Batches are recorded in <out stem>_batches.json, so a rerun with the same arguments picks up
+# where the last one stopped: it collects finished batches, and resubmits only prompts with no result.
+BATCH_DISCOUNT = 0.5
+BATCH_PRICE = {"input": 4.0, "output": 20.0, "cache_write_1h": 8.0, "cache_read": 0.2}  # $ per MTok before discount
+
+
+def batch_cost(usage) -> float:
+    return BATCH_DISCOUNT * (usage.input_tokens * BATCH_PRICE["input"] + usage.output_tokens * BATCH_PRICE["output"]
+                             + (usage.cache_creation_input_tokens or 0) * BATCH_PRICE["cache_write_1h"]
+                             + (usage.cache_read_input_tokens or 0) * BATCH_PRICE["cache_read"]) / 1e6
+
+
+def batch_request(rec: dict, args) -> dict:
+    from mc.server import request_text
+
+    # no `fallbacks` here: batch requests cannot set it, so a request the classifiers decline is a failure
+    return {"custom_id": rec["id"],
+            "params": {"model": args.model, "max_tokens": 32000,
+                       "system": [{"type": "text", "text": SYSTEM,
+                                   "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                       "output_config": {"effort": args.effort},
+                       "messages": [{"role": "user", "content": request_text(rec)}]}}
+
+
+async def execute_reply(rec: dict, text: str, stop: str, base: dict, model: str) -> dict:
+    """Run one reply's program and make the output row (the same shape generate_one writes)."""
+    from mc.server import grid_of, time_limit_of
+
+    grid = grid_of(rec["max_edge"])
+    if stop in ("refusal", "max_tokens"):
+        attempt = {**base, "program": None, "stats": {}, "error": {"type": stop, "message": "", "line": None}}
+        return {**rec, "ok": False, "teacher": model, "program": None, "attempts": [attempt], "build": None}
+    program = extract_program(text)
+    if program is None:
+        result = {"ok": False, "stats": {}, "build": None,
+                  "error": {"type": "NoCode", "message": "no ```python block in reply", "line": None}}
+    else:
+        async with EXEC:
+            result = await asyncio.to_thread(execute, program, size=grid, time_limit=time_limit_of(grid))
+        if result["ok"] and not result["build"]["blocks"]:
+            result = {**result, "ok": False,
+                      "error": {"type": "Empty", "message": "the program placed no blocks", "line": None}}
+    attempt = {**base, "program": program, "error": result["error"], "stats": result["stats"]}
+    # "reply" is the whole visible answer (the plan before the code included), kept for training with reasoning
+    return {**rec, "ok": result["ok"], "teacher": model, "program": program, "reply": text, "attempts": [attempt],
+            "build": result["build"] if result["ok"] else None}
+
+
+async def run_batch(args) -> None:
+    import anthropic
+
+    from mc.server import load_env_file
+
+    load_env_file()
+    client = anthropic.AsyncAnthropic(max_retries=5)
+    rows = [json.loads(l) for l in open(args.prompts)]
+    sample = stratified_sample(rows, args.n, args.seed)
+    by_id = {r["id"]: r for r in sample}
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    builds_dir = out.with_name(out.stem + "_builds")
+    builds_dir.mkdir(exist_ok=True)
+    state_path = out.with_name(out.stem + "_batches.json")
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"batches": []}
+
+    def save_state() -> None:
+        state_path.write_text(json.dumps(state, indent=1))
+
+    done_ids = {json.loads(l)["id"] for l in out.open()} if out.exists() else set()
+    spent = sum(b.get("cost", 0.0) for b in state["batches"])
+    pending_ids = {i for b in state["batches"] if not b.get("collected") for i in b["ids"]}
+    todo = [r for r in sample if r["id"] not in done_ids and r["id"] not in pending_ids]
+    print(f"{args.model} (batch)  {len(sample)} sampled, {len(done_ids)} done, {len(pending_ids)} in open batches, "
+          f"{len(todo)} to submit")
+    for i in range(0, len(todo), args.batch_size):
+        chunk = todo[i:i + args.batch_size]
+        batch = await client.messages.batches.create(requests=[batch_request(r, args) for r in chunk])
+        state["batches"].append({"id": batch.id, "ids": [r["id"] for r in chunk], "collected": False, "cost": 0.0})
+        save_state()
+        print(f"  submitted {batch.id}: {len(chunk)} requests")
+
+    stats = {"ok": 0, "fail": 0, "error": 0, "out_tokens": 0}
+    lock = asyncio.Lock()
+
+    async def handle(entry: dict, res) -> None:
+        rec = by_id.get(res.custom_id)
+        if rec is None:
+            return
+        if res.result.type != "succeeded":
+            detail = getattr(getattr(res.result, "error", None), "error", None)
+            print(f"  {res.custom_id}: {res.result.type} {getattr(detail, 'message', '') or ''}"[:200], file=sys.stderr)
+            stats["error"] += 1
+            return
+        msg = res.result.message
+        cost = batch_cost(msg.usage)
+        u = msg.usage
+        base = {"usage": {"input": u.input_tokens, "output": u.output_tokens, "reasoning": None,
+                          "cache_write": u.cache_creation_input_tokens or 0,
+                          "cache_read": u.cache_read_input_tokens or 0},
+                "cost": round(cost, 6), "model": msg.model, "provider": "anthropic-batch"}
+        text = "".join(b.text for b in msg.content if b.type == "text")
+        r = await execute_reply(rec, text, msg.stop_reason, base, args.model)
+        build = r.pop("build")
+        async with lock:
+            if build is not None:
+                (builds_dir / f"{r['id']}.json").write_text(json.dumps(build))
+            with out.open("a") as f:
+                f.write(json.dumps(r) + "\n")
+            entry["cost"] = entry.get("cost", 0.0) + cost
+            stats["ok" if r["ok"] else "fail"] += 1
+            stats["out_tokens"] += u.output_tokens
+            n = stats["ok"] + stats["fail"]
+            if n % 50 == 0:
+                total = sum(b.get("cost", 0.0) for b in state["batches"])
+                print(f"  [{n}] {stats['ok']} ok, {stats['fail']} failed, {stats['error']} API errors  "
+                      f"(${total:.2f} so far)", flush=True)
+
+    while True:
+        open_batches = [b for b in state["batches"] if not b.get("collected")]
+        if not open_batches:
+            break
+        waiting = 0
+        for entry in open_batches:
+            batch = await client.messages.batches.retrieve(entry["id"])
+            c = batch.request_counts
+            if batch.processing_status != "ended":
+                waiting += 1
+                print(f"  {entry['id']}: {batch.processing_status}, {c.processing} processing, {c.succeeded} "
+                      f"succeeded, {c.errored} errored", flush=True)
+                continue
+            already = {json.loads(l)["id"] for l in out.open()} if out.exists() else set()
+            tasks = []
+            async for res in await client.messages.batches.results(entry["id"]):
+                if res.custom_id not in already:  # a rerun after a crash mid-collection skips what was written
+                    tasks.append(asyncio.create_task(handle(entry, res)))
+            await asyncio.gather(*tasks)
+            entry["collected"] = True
+            save_state()
+            print(f"  collected {entry['id']}: {c.succeeded} succeeded, {c.errored} errored, {c.expired} expired, "
+                  f"{c.canceled} canceled  (${entry['cost']:.2f})", flush=True)
+        if waiting:
+            await asyncio.sleep(args.poll)
+
+    n = stats["ok"] + stats["fail"]
+    total = sum(b.get("cost", 0.0) for b in state["batches"])
+    print(f"\ndone this run: {stats['ok']}/{n} executed, {stats['fail']} failed, {stats['error']} API errors "
+          f"(rerun to resubmit those)")
+    print(f"output tokens: {stats['out_tokens']:,} ({stats['out_tokens'] / max(n, 1):,.0f} per prompt)")
+    print(f"cost, all batches for {out.name}: ${total:.2f} (${spent:.2f} before this run)  ->  "
+          f"${total / max(len(done_ids) + n, 1) * 1000:.2f} per 1k prompts")
+
+
 async def run(args) -> None:
-    backend = OpenRouterBackend(args.model, args.effort, args.quantizations.split(",") if args.quantizations else None)
+    if args.model.startswith("claude"):
+        backend = AnthropicBackend(args.model, args.effort)
+    else:
+        backend = OpenRouterBackend(args.model, args.effort,
+                                    args.quantizations.split(",") if args.quantizations else None)
     rows = [json.loads(l) for l in open(args.prompts)]
     sample = stratified_sample(rows, args.n, args.seed)
     out = Path(args.out)
@@ -227,7 +429,8 @@ async def run(args) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1017")
+    p.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1017",
+                   help="an OpenRouter model id, or a claude-* id for the Anthropic API (ANTHROPIC_API_KEY)")
     p.add_argument("--prompts", default="data/prompts/eval.jsonl")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", required=False)
@@ -238,6 +441,10 @@ def main() -> None:
     p.add_argument("--quantizations", default="fp8,fp4",
                    help="comma list of provider quantizations to allow ('' = any provider)")
     p.add_argument("--budget", type=float, default=None, help="stop starting new prompts after this many $")
+    p.add_argument("--batch", action="store_true",
+                   help="claude-* only: use the Message Batches API (half price, results within a day, no repair turn)")
+    p.add_argument("--batch-size", type=int, default=2000, help="requests per batch")
+    p.add_argument("--poll", type=float, default=60, help="seconds between checks on open batches")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     if args.dry_run:
@@ -247,6 +454,11 @@ def main() -> None:
         return
     if not args.out:
         p.error("--out is required")
+    if args.batch:
+        if not args.model.startswith("claude"):
+            p.error("--batch needs a claude-* model")
+        asyncio.run(run_batch(args))
+        return
     asyncio.run(run(args))
 
 

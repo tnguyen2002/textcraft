@@ -1,6 +1,9 @@
-"""Serve the trained student (DPO round 3) on Modal for the in-game /build command.
+"""Serve the student on Modal for the in-game /build command: the base Qwen3.5-4B, with no post-training.
 
-A Modal class that loads the checkpoint into vLLM once per container and samples n programs per request.
+The student writes programs for the two-function API (dsl/spec.md) from the system prompt alone; the SFT and
+DPO checkpoints on the volume were trained on the earlier DSL and no longer match it.
+
+A Modal class that loads the model into vLLM once per container and samples n programs per request.
 The container scales to zero after SCALEDOWN seconds idle, so you pay only while builds are being made.
 The local build server (mc/server.py) calls it with the Modal client; nothing is exposed on the web.
 
@@ -9,7 +12,8 @@ The local build server (mc/server.py) calls it with the Modal client; nothing is
 
 Settings (environment variables at deploy time):
     TEXTCRAFT_BUILD_GPU        GPU type (default H100: fastest and, per token, cheapest for this 4B model)
-    TEXTCRAFT_BUILD_MODEL      checkpoint dir on the `textcraft` volume (default checkpoints/dpo_r3)
+    TEXTCRAFT_BUILD_MODEL      a Hugging Face model id, or a checkpoint dir on the `textcraft` volume
+                               (default Qwen/Qwen3.5-4B, the base model)
     TEXTCRAFT_BUILD_SCALEDOWN  idle seconds before the container shuts down (default 120)
 """
 
@@ -24,7 +28,7 @@ from pathlib import Path
 import modal
 
 GPU = os.environ.get("TEXTCRAFT_BUILD_GPU", "H100")
-MODEL = os.environ.get("TEXTCRAFT_BUILD_MODEL", "checkpoints/dpo_r3")
+MODEL = os.environ.get("TEXTCRAFT_BUILD_MODEL", "Qwen/Qwen3.5-4B")
 SCALEDOWN = int(os.environ.get("TEXTCRAFT_BUILD_SCALEDOWN", "120"))
 
 app = modal.App("textcraft-build")
@@ -59,7 +63,7 @@ class Builder:
 
         t0 = time.time()
         self.engine = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(
-            model=resolve(os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=8192,
+            model=resolve(os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=16384,  # the system prompt (the API reference) + a 6144-token program
             gpu_memory_utilization=0.85, limit_mm_per_prompt={"image": 0, "video": 0}))
         self.load_seconds = time.time() - t0
         self.fresh = True

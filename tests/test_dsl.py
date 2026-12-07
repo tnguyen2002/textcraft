@@ -1,6 +1,5 @@
 import time
 
-import numpy as np
 import pytest
 
 from dsl import blocks as B
@@ -49,93 +48,72 @@ def test_shape_heuristics():
 
 # --- grid primitives -------------------------------------------------------------------------------
 
-def test_fill_inclusive_and_hollow():
+def test_fill_inclusive_outline_and_hollow():
     g = Grid(16)
-    g.fill(0, 0, 0, 4, 0, 4, "stone")
+    g.safeFill(0, 0, 0, 4, 0, 4, "stone")
     assert len(g.to_build()["blocks"]) == 25
     g = Grid(16)
-    g.fill(1, 1, 1, 5, 5, 5, "stone", hollow=True)
+    g.safeFill(1, 1, 1, 5, 5, 5, "stone", {"mode": "outline"})
     assert len(g.to_build()["blocks"]) == 5 ** 3 - 3 ** 3
 
 
-def test_hollow_leaves_interior_untouched():
+def test_outline_leaves_interior_and_hollow_clears_it():
     g = Grid(16)
-    g.place(3, 3, 3, "gold_block")
-    g.fill(1, 1, 1, 5, 5, 5, "stone", hollow=True)
+    g.safeSetBlock(3, 3, 3, "gold_block")
+    g.safeFill(1, 1, 1, 5, 5, 5, "stone", {"mode": "outline"})
     assert at(g.to_build(), 3, 3, 3) == "gold_block"
+    g.safeFill(1, 1, 1, 5, 5, 5, "stone", {"mode": "hollow"})
+    assert at(g.to_build(), 3, 3, 3) is None
 
 
-def test_walls_and_clear():
+def test_keep_replace_filter_and_air():
     g = Grid(16)
-    g.walls(0, 0, 0, 4, 2, 4, "stone")
-    assert len(g.to_build()["blocks"]) == 3 * 16  # 16-block ring, 3 high
-    g.clear(0, 0, 0, 4, 2, 0)
-    assert len(g.to_build()["blocks"]) == 3 * 11
+    g.safeFill(0, 0, 0, 4, 0, 0, "stone")
+    g.safeFill(0, 0, 0, 4, 0, 4, "oak_planks", {"mode": "keep"})          # only the empty positions
+    b = g.to_build()
+    assert at(b, 2, 0, 0) == "stone" and at(b, 2, 0, 2) == "oak_planks" and len(b["blocks"]) == 25
+    g.safeFill(0, 0, 0, 4, 0, 4, "bricks", {"replaceFilter": "stone"})    # only the stone row
+    b = g.to_build()
+    assert at(b, 2, 0, 0) == "bricks" and at(b, 2, 0, 2) == "oak_planks"
+    g.safeFill(0, 0, 0, 4, 0, 0, "minecraft:air")
+    assert len(g.to_build()["blocks"]) == 20
+    g.safeSetBlock(2, 0, 2, "glass", {"mode": "keep"})                     # occupied: kept
+    assert at(g.to_build(), 2, 0, 2) == "oak_planks"
+
+
+def test_block_states_in_options_or_string():
+    g = Grid(8)
+    g.safeSetBlock(0, 0, 0, "oak_stairs", {"blockStates": {"facing": "east", "half": "top"}})
+    g.safeSetBlock(1, 0, 0, "oak_stairs[facing=east,half=top]")
+    b = g.to_build()
+    assert at(b, 0, 0, 0) == at(b, 1, 0, 0) == "oak_stairs[facing=east,half=top]"
 
 
 def test_clipping_is_counted_not_fatal():
     g = Grid(8)
-    g.fill(-2, 0, 0, 1, 0, 0, "stone")
+    g.safeFill(-2, 0, 0, 1, 0, 0, "stone")
     assert len(g.to_build()["blocks"]) == 2 and g.clipped == 2
-    g.place(100, 0, 0, "stone")
+    g.safeSetBlock(100, 0, 0, "stone")
     assert g.clipped == 3
 
 
-def test_line_endpoints_and_length():
-    g = Grid(16)
-    g.line(0, 0, 0, 9, 3, 0, "stone")
-    b = g.to_build()
-    assert len(b["blocks"]) == 10 and at(b, 0, 0, 0) and at(b, 9, 3, 0)
-
-
-def test_cylinder_hollow_ring_and_axis():
-    g = Grid(32)
-    g.cylinder(10, 0, 10, 4, 3, "stone", hollow=True)
-    pts = np.array(g.to_build()["blocks"])[:, :3]
-    assert set(pts[:, 1]) == {0, 1, 2}
-    assert at(g.to_build(), 10, 0, 10) is None  # center empty
-    g = Grid(32)
-    g.cylinder(5, 10, 10, 2, 6, "stone", axis="x")
-    pts = np.array(g.to_build()["blocks"])[:, :3]
-    assert pts[:, 0].min() == 5 and pts[:, 0].max() == 10
-
-
-def test_dome_is_upper_half():
-    g = Grid(32)
-    g.dome(16, 0, 16, 5, "stone")
-    ys = np.array(g.to_build()["blocks"])[:, 1]
-    assert ys.min() == 0 and ys.max() == 5
-
-
-def test_roof_gable_stairs_ridge_and_gable():
-    g = Grid(32)
-    g.roof_gable(0, 0, 6, 4, 5, "oak_stairs", axis="x", gable="oak_planks")
-    b = g.to_build()
-    assert at(b, 3, 5, 0) == "oak_stairs[facing=south,half=bottom]"  # low-z slope ascends toward +z
-    assert at(b, 3, 5, 4) == "oak_stairs[facing=north,half=bottom]"
-    assert at(b, 3, 7, 2) == "oak_slab[type=bottom]"  # ridge row of a 5-wide roof
-    assert at(b, 0, 5, 2) == "oak_planks" and at(b, 6, 6, 2) == "oak_planks"  # gable end walls
-    assert at(b, 3, 5, 2) is None  # nothing under the roof in the middle
-
-
-def test_roof_gable_axis_z_and_overhang():
-    g = Grid(32)
-    g.roof_gable(5, 5, 9, 9, 0, "stone_brick_stairs", axis="z", overhang=1)
-    b = g.to_build()
-    assert at(b, 4, 0, 4) == "stone_brick_stairs[facing=east,half=bottom]"
-    assert at(b, 10, 0, 10) == "stone_brick_stairs[facing=west,half=bottom]"
-
-
-def test_bad_block_raises_dsl_error():
-    with pytest.raises(DSLError, match="unknown block"):
-        Grid(8).place(0, 0, 0, "diamond")
+@pytest.mark.parametrize("call, msg", [
+    (lambda g: g.safeSetBlock(0, 0, 0, "diamond"), "unknown block"),
+    (lambda g: g.safeFill(0, 0, 0, 1, 1, 1, "stone", {"mode": "solid"}), "unknown mode"),
+    (lambda g: g.safeSetBlock(0, 0, 0, "stone", {"mode": "hollow"}), "unknown mode"),
+    (lambda g: g.safeFill(0, 0, 0, 1, 1, 1, "stone", {"hollow": True}), "unknown option"),
+    (lambda g: g.safeFill(0, 0, 0, 1, 1, 1, "stone", "hollow"), "options must be a dict"),
+])
+def test_bad_calls_raise_dsl_error(call, msg):
+    with pytest.raises(DSLError, match=msg):
+        call(Grid(8))
 
 
 # --- auto states -----------------------------------------------------------------------------------
 
 def test_door_gets_upper_half():
     g = Grid(8)
-    g.place(2, 0, 2, "oak_door", facing="south")
+    g.safeSetBlock(2, 0, 2, "oak_door", {"blockStates": {"facing": "south"}})
     g.finalize()
     b = g.to_build()
     assert at(b, 2, 0, 2) == "oak_door[facing=south,half=lower]"
@@ -144,18 +122,29 @@ def test_door_gets_upper_half():
 
 def test_explicit_halves_untouched():
     g = Grid(8)
-    g.place(2, 0, 2, "oak_door[half=lower]")
-    g.place(2, 1, 2, "oak_door[half=upper]")
+    g.safeSetBlock(2, 0, 2, "oak_door[half=lower]")
+    g.safeSetBlock(2, 1, 2, "oak_door[half=upper]")
     g.finalize()
     b = g.to_build()
     assert at(b, 2, 0, 2) == "oak_door[half=lower]" and at(b, 2, 1, 2) == "oak_door[half=upper]"
 
 
+def test_explicit_lower_half_alone_gets_its_upper_half():
+    g = Grid(8)
+    g.safeSetBlock(2, 0, 2, "iron_door[facing=north,half=lower,hinge=left]")
+    g.safeSetBlock(4, 0, 4, "oak_door[half=lower]")
+    g.safeSetBlock(4, 1, 4, "stone")
+    g.finalize()
+    b = g.to_build()
+    assert at(b, 2, 1, 2) == "iron_door[facing=north,half=upper,hinge=left]"
+    assert at(b, 4, 0, 4) == "oak_door[half=lower]" and at(b, 4, 1, 4) == "stone"   # nothing is overwritten
+
+
 def test_pane_and_fence_connections():
     g = Grid(8)
-    g.fill(0, 0, 0, 0, 0, 0, "stone")
-    g.fill(1, 0, 0, 3, 0, 0, "glass_pane")
-    g.fill(0, 0, 3, 3, 0, 3, "oak_fence")
+    g.safeFill(0, 0, 0, 0, 0, 0, "stone")
+    g.safeFill(1, 0, 0, 3, 0, 0, "glass_pane")
+    g.safeFill(0, 0, 3, 3, 0, 3, "oak_fence")
     g.finalize()
     b = g.to_build()
     assert at(b, 1, 0, 0) == "glass_pane[east=true,north=false,south=false,west=true]"
@@ -165,14 +154,14 @@ def test_pane_and_fence_connections():
 
 def test_explicit_connections_untouched():
     g = Grid(8)
-    g.place(1, 0, 0, "glass_pane[north=true,south=true]")
+    g.safeSetBlock(1, 0, 0, "glass_pane[north=true,south=true]")
     g.finalize()
     assert at(g.to_build(), 1, 0, 0) == "glass_pane[north=true,south=true]"
 
 
 def test_wall_up_only_at_ends_and_corners():
     g = Grid(8)
-    g.fill(0, 0, 0, 4, 0, 0, "cobblestone_wall")
+    g.safeFill(0, 0, 0, 4, 0, 0, "cobblestone_wall")
     g.finalize()
     b = g.to_build()
     assert "up=false" in at(b, 2, 0, 0) and "east=low" in at(b, 2, 0, 0)
@@ -205,9 +194,8 @@ def test_unavailable_builtins():
 
 
 def test_error_line_numbers():
-    r = run_program("x = 1\nplace(0, 0, 0, 'stone')\nplace(0, 0, 0, 'not_a_block')\n")
-    assert r["error"]["type"] == "DSLError" and r["error"]["line"] == 3
-    assert r["error"]["message"].startswith("unknown block 'not_a_block'")
+    r = run_program("x = 1\nsafeSetBlock(0, 0, 0, 'stone')\nsafeSetBlock(0, 0, 0)\n")
+    assert r["error"]["type"] == "TypeError" and r["error"]["line"] == 3
     r = run_program("a = [1]\n\nb = a[5]\n")
     assert r["error"]["type"] == "IndexError" and r["error"]["line"] == 3
 
@@ -217,11 +205,11 @@ def test_run_program_ok_with_math_random_functions():
 def ring(y, r, block):
     for i in range(16):
         a = i * math.tau / 16
-        place(round(20 + r * math.cos(a)), y, round(20 + r * math.sin(a)), block)
+        safeSetBlock(round(20 + r * math.cos(a)), y, round(20 + r * math.sin(a)), block)
 for y in range(3):
     ring(y, 6, random.choice(["stone_bricks", "mossy_stone_bricks"]))
 blocks = [f"{w}_planks" for w in ("oak", "spruce")]
-fill(0, 0, 0, 1, 0, 1, blocks[1])
+safeFill(0, 0, 0, 1, 0, 1, blocks[1])
 """
     r = run_program(src)
     assert r["ok"], r["error"]
@@ -235,9 +223,9 @@ import random as rnd
 from random import choice as pick
 from math import sin, pi
 for _ in range(3):
-    place(randint(0, 9), 0, int(5 + 3 * sin(pi / 2)), pick(["stone", "dirt"]))
+    safeSetBlock(randint(0, 9), 0, int(5 + 3 * sin(pi / 2)), pick(["stone", "dirt"]))
 x = random() + rnd.random() + uniform(0, 1)
-place(0, 0, 0, choice(["short_grass"]))
+safeSetBlock(0, 0, 0, choice(["short_grass"]))
 """
     r = run_program(src)
     assert r["ok"], r["error"]
@@ -252,14 +240,14 @@ def test_other_imports_rejected(src):
 
 
 def test_random_is_deterministic():
-    src = "for i in range(50): place(random.randint(0, 30), 0, random.randint(0, 30), 'stone')"
+    src = "for i in range(50): safeSetBlock(random.randint(0, 30), 0, random.randint(0, 30), 'stone')"
     assert run_program(src)["build"] == run_program(src)["build"]
 
 
 # --- executor (subprocess) -------------------------------------------------------------------------
 
 def test_execute_ok():
-    r = execute("fill(0, 0, 0, 2, 2, 2, 'stone')")
+    r = execute("safeFill(0, 0, 0, 2, 2, 2, 'stone')")
     assert r["ok"] and r["stats"]["blocks"] == 27
     assert r["build"]["palette"] == ["stone"]
 
@@ -277,7 +265,7 @@ def test_execute_timeout_cannot_be_swallowed():
 
 
 def test_execute_write_cap():
-    r = execute("for i in range(1000):\n    fill(0, 0, 0, 63, 63, 63, 'stone')", time_limit=5)
+    r = execute("for i in range(1000):\n    safeFill(0, 0, 0, 63, 63, 63, 'stone')", time_limit=5)
     assert not r["ok"] and r["error"]["type"] in ("DSLError", "Timeout")
 
 
@@ -287,28 +275,43 @@ def test_execute_recursion():
 
 
 def test_execute_many_preserves_order():
-    srcs = [f"fill(0, 0, 0, {i}, 0, 0, 'stone')" for i in range(6)] + ["import os"]
+    srcs = [f"safeFill(0, 0, 0, {i}, 0, 0, 'stone')" for i in range(6)] + ["import os"]
     rs = execute_many(srcs, workers=4)
     assert [r["stats"].get("blocks") for r in rs[:6]] == [1, 2, 3, 4, 5, 6]
     assert rs[6]["error"]["type"] == "Forbidden"
 
 
-def test_mcbench_api_has_only_setblock_and_fill():
-    r = execute("""
-safeFill(0, 0, 0, 4, 4, 4, "stone")
-safeFill(0, 0, 0, 4, 4, 4, "glass", {"mode": "hollow"})                      # shell of glass, inside cleared
-safeFill(1, 1, 1, 3, 1, 3, "oak_planks", {"mode": "keep"})                   # fills the cleared layer
-safeFill(0, 0, 0, 4, 4, 4, "bricks", {"mode": "replace", "replaceFilter": "oak_planks"})
-safeFill(0, 0, 0, 4, 0, 4, "minecraft:cobblestone", {"mode": "outline"})     # edge ring of the bottom face
-safeSetBlock(2, 1, 2, "oak_stairs", {"blockStates": {"facing": "east"}, "mode": "keep"})   # occupied: kept
-safeSetBlock(2, 2, 2, "oak_stairs", {"blockStates": {"facing": "east"}})
-""", api="mcbench")
-    assert r["ok"], r["error"]
-    at = {(x, y, z): r["build"]["palette"][i] for x, y, z, i in r["build"]["blocks"]}
-    assert at[(2, 1, 2)] == "bricks" and at[(2, 2, 2)] == "oak_stairs[facing=east]" and (2, 3, 2) not in at
-    assert at[(0, 0, 0)] == "cobblestone" and at[(2, 0, 2)] == "cobblestone" and at[(4, 4, 4)] == "glass"
-    assert len(at) == 125 - 27 + 9 + 1
-    for src in ("fill(0, 0, 0, 1, 1, 1, 'stone')", "roof_gable(0, 0, 4, 4, 3, 'oak_stairs')"):
-        assert execute(src, api="mcbench")["error"]["type"] == "NameError"
-    assert execute("safeFill(0, 0, 0, 1, 1, 1, 'stone')")["error"]["type"] == "NameError"   # not in the DSL
-    assert execute("safeFill(0,0,0,1,1,1,'stone',{'mode':'solid'})", api="mcbench")["error"]["type"] == "DSLError"
+def test_only_the_two_building_functions_exist():
+    for src in ("fill(0, 0, 0, 1, 1, 1, 'stone')", "place(0, 0, 0, 'stone')",
+                "roof_gable(0, 0, 4, 4, 3, 'oak_stairs')", "walls(0, 0, 0, 4, 4, 4, 'stone')"):
+        assert execute(src)["error"]["type"] == "NameError", src
+
+
+def test_invalid_blocks_states_and_options_are_warnings_not_errors():
+    r = execute("""safeFill(0, 0, 0, 4, 0, 4, "stone")
+for x in range(3):
+    safeSetBlock(x, 1, 0, "spruce_fences")
+safeSetBlock(0, 1, 1, "cobblestone_stairs", {"blockStates": {"facing": "up"}})
+safeFill(0, 1, 2, 4, 1, 2, "spruce_planks", {"blockStates": {"mode": "keep"}})
+safeFill(0, 1, 3, 4, 1, 3, "stone_bricks", {"mode": "solid"})
+safeSetBlock("a", 1, 4, "stone")
+safeSetBlock(4, 1, 4, "oak_planks")
+""")
+    assert r["ok"] and r["stats"]["blocks"] == 26 and r["stats"]["warnings"] == 7      # the valid calls still ran
+    w = r["warnings"]
+    assert [(x["line"], x["count"]) for x in w] == [(3, 3), (4, 1), (5, 1), (6, 1), (7, 1)]
+    assert "did you mean" in w[0]["message"] and "valid facing" in w[1]["message"] and "no property 'mode'" in w[2]["message"]
+    assert "unknown mode" in w[3]["message"] and "must be a number" in w[4]["message"]
+    bad = execute("safeSetBlock(0, 0, 0, 'not_a_block')\nx = [1][5]")
+    assert not bad["ok"] and bad["error"]["type"] == "IndexError" and bad["warnings"][0]["line"] == 1
+
+
+def test_set_block_takes_a_replace_filter_like_fill():
+    g = Grid(8)
+    g.safeFill(0, 0, 0, 1, 0, 0, "stone_bricks")
+    g.safeSetBlock(0, 0, 0, "mossy_stone_bricks", {"mode": "replace", "replaceFilter": "stone_bricks"})
+    g.safeSetBlock(2, 0, 0, "mossy_stone_bricks", {"replaceFilter": "stone_bricks"})      # empty: not stone_bricks
+    b = g.to_build()
+    assert at(b, 0, 0, 0) == "mossy_stone_bricks" and at(b, 1, 0, 0) == "stone_bricks" and at(b, 2, 0, 0) is None
+    r = execute("safeFill(0,0,0,3,0,3,'stone_bricks')\nsafeSetBlock(1,0,1,'andesite',{'replaceFilter':'stone_bricks'})")
+    assert r["ok"] and r["stats"]["warnings"] == 0

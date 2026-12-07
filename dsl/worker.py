@@ -1,4 +1,4 @@
-"""Subprocess entry point: read {"source", "size", "seed", "time_limit", "api"} JSON on stdin, write result JSON.
+"""Subprocess entry point: read {"source", "size", "seed", "time_limit"} JSON on stdin, write result JSON.
 
 Invoked by dsl.executor; not meant to be run by hand.
 """
@@ -37,8 +37,7 @@ def main() -> None:
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, time_limit)
     try:
-        result = run_program(req["source"], size=int(req.get("size", 64)), seed=int(req.get("seed", 0)),
-                             api=req.get("api", "dsl"))
+        result = run_program(req["source"], size=int(req.get("size", 64)), seed=int(req.get("seed", 0)))
     except _Timeout:
         result = {"ok": False, "error": {"type": "Timeout", "message": f"exceeded {time_limit}s", "line": None},
                   "build": None, "stats": {}}

@@ -21,7 +21,7 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
-MIN_BLOCKS = {16: 20, 32: 60, 64: 150}
+MIN_BLOCKS = {16: 20, 32: 60, 64: 150, 128: 400}
 EDGE_SLACK = 1.25  # allow builds up to 25% (+2 blocks) past the requested max edge
 MAX_JUNK = 0.025
 JUNK_CLUMP = 8  # ungrounded clumps smaller than this count as junk

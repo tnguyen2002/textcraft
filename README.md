@@ -8,12 +8,13 @@ Text → Minecraft build model, post-trained with VLM-judged preferences (2 cand
 
 - **Prompts:** done. 53,004 train and 500 eval prompts in `data/prompts/` (see `stats.json`).
 - **Renderer:** working prototype. It renders 5 views per build with real Minecraft textures, plus A-vs-B comparison sheets.
-- **DSL + executor:** done. AST-whitelisted Python, run in a subprocess with a time limit; auto pane/fence/wall connections and door halves; ~110 programs/s. The model-facing reference is `dsl/spec.md`.
+- **Build API + executor:** the model writes a Python program that calls two functions, `safeSetBlock` and `safeFill` (the helpers MC-Bench gives its models; wrappers over `/setblock` and `/fill`). It replaced the earlier ten-function DSL (`fill`, `walls`, `roof_gable`, ...) on Dec 6 2026. Invalid block names, states and options are warnings (the call is skipped). AST-whitelisted Python, run in a subprocess with a time limit; auto pane/fence/wall connections and door halves. The model-facing reference is `dsl/spec.md`.
+- **Student:** `/build` now runs the base Qwen3.5-4B with the reference in its system prompt and no post-training. The SFT and DPO checkpoints, and the programs under `data/` (teacher, SFT, DPO, eval), were written in the earlier DSL and no longer execute; retraining on the two-function API is not done.
 - **Next:** Claude-written builds for ~100 eval prompts, known-winner judge-validation pairs, small-judge vs Claude-judge comparison.
 
 ## Minecraft: `/build` in-game
 
-Type `/build <description>` in Minecraft Java 1.20.1 (Fabric) and the DPO round-3 model generates the build and places it in front of you. Quick start (step-by-step install from scratch in [mc/INSTALL.md](mc/INSTALL.md); costs and config in [mc/README.md](mc/README.md)):
+Type `/build <description>` in Minecraft Java 1.20.1 (Fabric) and the model (the base Qwen3.5-4B, or Claude with `/build teacher`) generates the build and places it in front of you. Quick start (step-by-step install from scratch in [mc/INSTALL.md](mc/INSTALL.md); costs and config in [mc/README.md](mc/README.md)):
 
 ```bash
 uv run modal deploy mc/modal_app.py      # once: vLLM on a Modal H100, scales to zero after 120 s idle
@@ -21,7 +22,7 @@ uv run python -m mc.server               # local build server on http://127.0.0.
 cd mc/mod && JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew build   # mod jar in mc/mod/build/libs/
 ```
 
-Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build small|medium|large <text>`, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
+Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build small|medium|large <text>`, `/refine <change>` to alter the last build, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
 
 ## Setup on a new machine
 
@@ -50,10 +51,9 @@ On headless Linux, the renderer's `gl`/`canvas` packages also need system librar
 | `prompts/taxonomy.py` | category / style / size / phrasing axes used to sample prompt specs |
 | `prompts/generate.py` | generates prompts with Claude (resumable; reports token cost) |
 | `prompts/finalize.py` | exact + embedding near-dup removal (cosine ≥ 0.96), stratified 500-prompt eval split |
-| `dsl/spec.md` | model-facing DSL reference (World, Blocks, Functions, Example), used in generation prompts |
-| `dsl/api.py` | voxel grid + DSL functions (fill, walls, place, line, cylinder, sphere, dome, roof_gable, clear) and auto block states |
+| `dsl/spec.md` | model-facing reference (World, Blocks, Functions, Example), used in the system prompt |
+| `dsl/api.py` | voxel grid + the two building functions (`safeSetBlock`, `safeFill`, with MC-Bench's modes: keep, outline, hollow, replace with a filter) and auto block states |
 | `dsl/sandbox.py`, `dsl/worker.py`, `dsl/executor.py` | AST whitelist + restricted builtins; subprocess per program with time/CPU limits; `execute()` / `execute_many()` |
-| `dsl/mcbench.py` | alternative two-function API (`safeSetBlock`, `safeFill`, as in MC-Bench) on the same grid: `execute(src, api="mcbench")`; used by `/build mcbench` |
 | `dsl/blocks.py`, `dsl/blocks_1_20_1.json` | block-state validation (table exported by `render/viewer/export-blocks.js`) |
 | `tests/test_dsl.py` | DSL / sandbox / executor tests (`uv run pytest`) |
 | `render/test_builds.py` | hand-made test builds; defines the build JSON format (`palette` + `[x, y, z, i]` blocks) |

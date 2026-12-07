@@ -1,7 +1,8 @@
 # /build in Minecraft
 
-Type `/build a cozy medieval cottage with a thatched roof` in a Minecraft world and the trained model
-(DPO round 3, `checkpoints/dpo_r3`) writes a DSL program, the program runs in the sandbox, and the blocks
+Type `/build a cozy medieval cottage with a thatched roof` in a Minecraft world and the student model
+(the base Qwen3.5-4B, no post-training; or Claude with `/build teacher`) writes a Python program that calls
+two functions, `safeSetBlock` and `safeFill`, the program runs in the sandbox, and the blocks
 appear in front of you, facing you.
 
 ```
@@ -56,7 +57,8 @@ Test it without Minecraft (the first call takes ~4 minutes while the GPU starts)
 curl -s -X POST localhost:8765/build -H 'Content-Type: application/json' -d '{"prompt": "a small stone watchtower", "size": "small"}' | head -c 300
 ```
 
-Options: `--n 3` candidates per batch (sampled in parallel; the first that passes the quality filters wins),
+Options: `--n 1` candidate per try (the default; with `--n 3` three are sampled in parallel and the first that
+passes the quality filters wins, at the cost of sometimes swapping the build you watched for another at the end),
 `--tries 2` batches before giving up, `--port`, `--host 0.0.0.0` to let other machines on your network use it.
 
 **Local MLX backend (free, no Modal):** download the MLX model from Hugging Face (~8.4 GB) and point the server at it:
@@ -100,42 +102,70 @@ the build server running:
 /build a cozy medieval cottage with a thatched roof and a small garden
 /build small a stone well with a wooden roof
 /build large a gothic cathedral with flying buttresses and a rose window
-/build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the trained model
+/build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
+/build agent large a pirate ship with three masts     # Claude, then it reviews renders of its build and revises it
 /build teacher large a gothic cathedral
-/build mcbench a stone well with a wooden roof        # Claude with only MC-Bench's two functions (setblock, fill)
 /build improve a stone well                            # an LLM first rewrites the prompt with more detail
-/build improve teacher large a gothic cathedral        # order: [improve] [teacher|mcbench] [size] description
+/build improve teacher large a gothic cathedral        # order: [improve] [teacher|agent] [size] description
+/build teacher xlarge a walled medieval town           # up to 128×128×128
+/refine add a chimney and swap the roof for dark oak   # change your last build
+/refine teacher make the windows taller                # the change written by Claude
 /build undo
 /build warm
 /build gpu on      # no cold starts until /build gpu off (~$4.29/hour)
 /build gpu off
 ```
 
-- Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64).
+- Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64), `xlarge` (≤128). An `xlarge`
+  program runs on a 128×128×128 grid instead of 64 and the request says so. It is meant for `teacher`.
 - Model: put `teacher` first (before the size, if any) to have Claude Opus 5.5 write the build through the
-  Anthropic API; without it the trained model on the server's backend writes it. The teacher needs
+  Anthropic API; without it the student on the server's backend writes it. The teacher needs
   `ANTHROPIC_API_KEY` in the server's environment or in the repo's `.env`, uses no GPU, writes one candidate
-  per try, and streams like the trained model after a few seconds of thinking. A small build measured 12 s and
+  per try, and streams like the student after a few seconds of thinking. A small build measured 12 s and
   ~$0.04 (Dec 6 2026). Change the model or its thinking effort with the server's `--teacher-model` and
-  `--teacher-effort`. Over HTTP it is `"model": "teacher"` in the `/build` or `/build/stream` body.
+  `--teacher-effort` (default `low`). Over HTTP it is `"model": "teacher"` in the `/build` or `/build/stream` body.
 - **Blocks stream in while the model writes the program**: each time it finishes a top-level statement, the
   server runs the program so far in the sandbox and sends the change, so you watch the build go up (the
   floor first, then walls, roof, details). Parts can change or vanish mid-way when the program carves out or
-  replaces earlier blocks, as it often does. The model writes 3 candidates in parallel and you watch the
+  replaces earlier blocks, as it often does. With the default `--n 1` what you watch is the build you get. With `--n 3` the model writes 3 candidates in parallel and you watch the
   first; if it fails the quality filters and another passes, the build switches to that one at the end.
   Set `"stream": false` in the config to wait and place the finished build in one go instead.
-- `mcbench` (in the model position) is for comparing output formats: the same Claude model as `teacher`,
-  but its program may call only `safeSetBlock` and `safeFill`, the two helpers of MC-Bench's orchestrator
-  (wrappers over `/setblock` and `/fill`, with their modes: keep, outline, hollow, replace with a filter).
-  It has no walls, line, cylinder, sphere, dome or roof helper and must write those with loops. The grid,
-  block list, sandbox, filters and automatic block states are the same as for the DSL (`dsl/mcbench.py`;
-  the prompt is the teacher's with the two-function reference). It is not MC-Bench's own prompt, which is
-  not in their public repos. A small build measured 25 s and ~$0.07 with `improve` (Dec 6 2026).
+- `agent` (in the model position) is the teacher in a review loop: it writes a program (blocks stream in
+  as usual), the server renders the build from five views (four corners and top-down), shows the model the
+  image plus any skipped calls, and the model changes the program with search/replace edits (only the lines
+  that need it, not a rewrite); the changed build replaces the old one in one step. The first review always
+  edits; after later ones the model may say it is done. `--agent-rounds 2` (the default) caps the revisions.
+  Its system prompt also lists what good builds have (shape first, depth, a small palette, texture within
+  a block family, gradients, restrained detail, context), which the review checks against. Renders are kept
+  in `mc/logs/renders/` and each round's program in `mc/logs/builds.jsonl`. It needs the renderer
+  (`render/viewer`, Node 22). Measured Dec 6 2026 on a medium forge: 74 s and about $0.25 in all, of which
+  the edit round took about 14 s (a full rewrite of a large ship took about 50 s).
+- A call with an invalid block name, block state or option is a warning, not an error: that call is skipped,
+  the rest of the program runs, and the chat summary says how many calls were skipped. Python errors
+  (syntax, a bad helper call, recursion) still fail the program, as does a program that places nothing.
+- Both models write for the same two-function API, the helpers MC-Bench gives its models (wrappers over
+  `/setblock` and `/fill`, with the modes keep, outline, hollow, and replace with a filter). There is no
+  walls, line, cylinder, sphere, dome or roof helper; programs write those with loops (`dsl/spec.md`).
+  The student is the base model reading that reference from its system prompt, so it fails much more often
+  than the teacher: of four small builds on Dec 6 2026, two passed the filters, one came back empty and one
+  had no program that ran (invalid block names and states, a syntax error).
 - `improve` (first word) sends the description to Claude (the `--teacher-model`, low effort) to be rewritten
   as a more detailed request: same subject, with concrete form, Minecraft materials and features, scaled to
   the size limit, at most ~90 words. The rewritten prompt is shown in chat and used for the build, with any
   model. It adds a few seconds and ~$0.01, and needs `ANTHROPIC_API_KEY` like the teacher. Over HTTP it is
   `"improve": true`.
+- `/refine <change>` alters your last build instead of making a new one. The model is sent the original
+  request, the program that produced the build and the change you asked for, and it writes only the code for
+  the change. That code runs after the earlier program on the same grid (it can use its variables and
+  functions, and removes blocks by filling them with air), and only the blocks that differ are placed, where
+  the build stands. Use it as often as you like: each refinement's code is appended to the build's program
+  under a `# Refinement: ...` comment, so the next `/refine` sees all of it. The size and the model are the
+  build's (`/refine teacher <change>` has Claude write the change whichever model made the build; a build
+  made by `agent` is refined by the teacher in one pass, without the review loop). Each refinement is its own
+  `/build undo` step, and after undoing one, `/refine` works on the build as it was before it. It refines the
+  newest build you have not undone, kept for as long as `/build undo` can reach it (`undoDepth`) and until the
+  game restarts. A refinement that fails, or whose code changes no blocks, leaves the build as it was. Over HTTP it is
+  `"refine": {"program": ..., "prompt": ...}` in the `/build` or `/build/stream` body (see `mc/server.py`).
 - Chat shows progress while the model works (and during the cold start).
 - The build's lowest layer is at your feet level, centred in front of you, 3 blocks away, with its front
   (the DSL's south side, where the model usually puts the door) turned toward you. Stand on flat ground

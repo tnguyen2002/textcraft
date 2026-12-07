@@ -5,7 +5,8 @@ it in a subprocess (dsl/worker.py) with a wall-clock limit and resource limits. 
 AST, runs the program against a Grid, and reports errors with line numbers.
 
 Allowed: plain Python expressions and statements (assignments, if/for/while, def, lambda, comprehensions,
-f-strings), a fixed set of builtins, `math`, a seeded `random`, and the DSL functions.
+f-strings), a fixed set of builtins, `math`, a seeded `random`, and the two building functions
+(safeSetBlock, safeFill).
 `import math` / `import random` (and `from math import sin`, `import random as r`, ...) are accepted and
 rewritten to bind the safe versions; any other import is rejected.
 Not allowed: class, try/with, global/nonlocal, del, yield/async, names starting with "__", and any
@@ -17,13 +18,14 @@ from __future__ import annotations
 
 import ast
 import math
+import sys
 import random as _random
 import time
 import traceback
 from types import SimpleNamespace
 
 from . import blocks as B
-from .api import DSLError, Grid
+from .api import DSLError, DSLLimit, Grid
 
 MAX_SOURCE_CHARS = 20_000
 
@@ -125,27 +127,46 @@ class _Random:
         return self.random()
 
 
-APIS = ("dsl", "mcbench")
+MAX_WARNINGS = 50  # kept in the result; the total is in stats["warnings"]
 
 
-def namespace(grid: Grid, seed: int = 0, api: str = "dsl") -> dict:
-    """The names a program sees. api="mcbench" swaps the DSL functions for safeSetBlock / safeFill."""
-    if api not in APIS:
-        raise ValueError(f"unknown api {api!r} (valid: {', '.join(APIS)})")
+def namespace(grid: Grid, seed: int = 0, warnings: list | None = None) -> dict:
+    """The names a program sees: safe builtins, math, random, SIZE and the two building functions.
+
+    A building call with an invalid block, block state or option does not stop the program: the call is
+    skipped and {"line", "message"} is appended to `warnings` (with a "count" for repeats of the same line
+    and message). Only a resource limit (DSLLimit) still raises."""
+    warnings = [] if warnings is None else warnings
+    seen: dict[tuple, dict] = {}
+
+    def guarded(fn):
+        def call(*args):
+            try:
+                fn(*args)
+            except DSLLimit:
+                raise
+            except (DSLError, B.BlockError) as e:
+                frame = sys._getframe(2)  # call <- the lambda in the namespace <- the program
+                line = frame.f_lineno if frame.f_code.co_filename == "<program>" else None
+                key = (line, str(e))
+                if key in seen:
+                    seen[key]["count"] += 1
+                else:
+                    seen[key] = {"line": line, "message": str(e), "count": 1}
+                    warnings.append(seen[key])
+        return call
+
+    set_block, fill = guarded(grid.safeSetBlock), guarded(grid.safeFill)
     ns = {"__builtins__": dict(_SAFE_BUILTINS)}
     ns["__builtins__"]["print"] = lambda *a, **k: None
     rnd = _Random(seed)
     ns.update(
         math=_MATH, random=rnd, SIZE=grid.size,
         choice=rnd.choice, randint=rnd.randint, uniform=rnd.uniform,  # common bare uses
+        safeSetBlock=lambda x, y, z, blockType, options=None: set_block(x, y, z, blockType, options),
+        safeFill=lambda x1, y1, z1, x2, y2, z2, blockType, options=None:
+            fill(x1, y1, z1, x2, y2, z2, blockType, options),
     )
-    if api == "mcbench":
-        from .mcbench import bind
-
-        ns.update(bind(grid))
-    else:
-        ns.update(place=grid.place, fill=grid.fill, walls=grid.walls, clear=grid.clear, line=grid.line,
-                  cylinder=grid.cylinder, sphere=grid.sphere, dome=grid.dome, roof_gable=grid.roof_gable)
     return ns
 
 
@@ -157,15 +178,19 @@ def _user_line(tb) -> int | None:
     return line
 
 
-def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20_000_000, api: str = "dsl") -> dict:
-    """Execute a program in-process. Returns {"ok", "error", "build", "stats"}."""
+def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20_000_000) -> dict:
+    """Execute a program in-process. Returns {"ok", "error", "build", "stats", "warnings"}.
+
+    "warnings" lists the building calls that were skipped (invalid block, state or option), at most
+    MAX_WARNINGS distinct ones; stats["warnings"] counts every skipped call."""
     t0 = time.perf_counter()
     grid = Grid(size=size, max_writes=max_writes)
+    warnings: list[dict] = []
     try:
         tree = check_ast(source)
         code = compile(tree, "<program>", "exec")
         try:
-            exec(code, namespace(grid, seed, api))
+            exec(code, namespace(grid, seed, warnings))
         except (DSLError, B.BlockError) as e:
             raise ProgramError("DSLError", str(e), _user_line(e.__traceback__)) from None
         except RecursionError as e:
@@ -179,7 +204,7 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         except Exception as e:  # noqa: BLE001 - executor bug, not the program's fault; report it distinctly
             raise ProgramError("InternalError", f"{type(e).__name__}: {e}") from None
     except ProgramError as e:
-        return {"ok": False, "error": e.as_dict(), "build": None,
+        return {"ok": False, "error": e.as_dict(), "build": None, "warnings": warnings[:MAX_WARNINGS],
                 "stats": {"exec_ms": round((time.perf_counter() - t0) * 1000, 1)}}
     build = grid.to_build()
     stats = {
@@ -188,6 +213,7 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         "clipped": grid.clipped,
         "ops": grid.ops,
         "writes": grid.writes,
+        "warnings": sum(w["count"] for w in warnings),
         "exec_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
     if build["blocks"]:
@@ -196,4 +222,4 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         p = np.asarray(build["blocks"])[:, :3]
         stats["bbox"] = {"min": p.min(0).tolist(), "max": p.max(0).tolist(),
                          "size": (p.max(0) - p.min(0) + 1).tolist()}
-    return {"ok": True, "error": None, "build": build, "stats": stats}
+    return {"ok": True, "error": None, "build": build, "stats": stats, "warnings": warnings[:MAX_WARNINGS]}
