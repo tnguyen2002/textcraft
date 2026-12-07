@@ -5,7 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.ArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
@@ -54,6 +56,9 @@ import java.util.stream.Stream;
  * /build [small|medium|large] <description>: asks the local textcraft build server for a build and places it
  * in front of the player, facing them. By default blocks appear while the model is still writing the program
  * (/build/stream). /build undo takes back the last build, or stops and takes back one in progress.
+ * /build batch <count> ...: the same request built `count` times at once, side by side in a row in front of the
+ * player, left to right, so several of the model's completions can be compared. Each is a build of its own for
+ * /build undo; a prompt rewrite is made once and shared by all of them.
  * /refine [teacher] <description>: asks for a change to the player's last build. The model is given the program
  * behind it and writes code that runs after it; only the blocks that change are placed, as a step of its own
  * for /build undo. It can be used again and again on the same build.
@@ -63,6 +68,9 @@ public class TextcraftBuild implements ModInitializer {
 
     /** The DSL grid is 64 blocks; builds sit around its centre, so a streamed build is anchored there. */
     private static final int GRID_CENTRE = 32;
+    /** The most builds one /build batch makes. */
+    private static final int MAX_BATCH = 8;
+    private static final Map<String, Integer> SIZE_EDGE = Map.of("small", 16, "medium", 32, "large", 64, "xlarge", 128);
 
     private static BuildConfig config;
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
@@ -80,7 +88,9 @@ public class TextcraftBuild implements ModInitializer {
 
     /** One /build or /refine in flight: where the player stood, and (once streaming) what has been placed. */
     private static final class Request {
-        final UUID id;
+        final UUID id; // the player
+        final UUID key = UUID.randomUUID(); // this request in `pending` (a batch has several per player)
+        final int slot, of; // /build batch: this is build `slot` (from 0, left to right) of `of`; otherwise 0 of 1
         final String prompt, size;
         final Built base; // /refine: the build being changed (null for /build)
         final String label; // names the job in /build undo
@@ -102,8 +112,10 @@ public class TextcraftBuild implements ModInitializer {
         int unknown;
 
         Request(UUID id, String prompt, String size, String model, ServerWorld world, BlockPos pos, Direction facing,
-                Built base) {
+                Built base, int slot, int of) {
             this.id = id;
+            this.slot = slot;
+            this.of = of;
             this.base = base;
             this.label = base == null ? prompt : "refine: " + prompt;
             if (base != null) { // same place and blocks as the build being changed
@@ -124,7 +136,7 @@ public class TextcraftBuild implements ModInitializer {
         }
     }
 
-    private static final Map<UUID, Request> pending = new HashMap<>();
+    private static final Map<UUID, Request> pending = new HashMap<>(); // by Request.key
     private static final List<PlaceJob> jobs = new ArrayList<>();
     private static final Map<UUID, Deque<PlaceJob>> history = new HashMap<>();
 
@@ -153,24 +165,31 @@ public class TextcraftBuild implements ModInitializer {
             return 1;
         }));
         // /build [improve] [teacher|agent|base|sft] [small|medium|large|xlarge] <description>
-        //   base: the student before training; sft: the student distilled from the teacher (its requests
-        //   are always rewritten into detailed ones first, as its training prompts were)
+        //   no model word: the server's default, the distilled Ministral student; base: the Qwen student before
+        //   training; sft: the distilled Qwen student (the distilled ones always have their requests rewritten
+        //   into detailed ones first, as their training prompts were)
         //   improve: an LLM first rewrites the description into a more detailed one
-        //   no model word: the server's student model; teacher: Claude; agent: Claude, which is then shown
+        //   teacher: Claude; agent: Claude, which is then shown
         //   renders of its build and revises it
-        for (boolean improve : new boolean[]{true, false}) {
-            var top = improve ? CommandManager.literal("improve") : root;
-            for (String model : new String[]{"teacher", "agent", "base", "sft", ""}) {
-                var node = model.isEmpty() ? top : CommandManager.literal(model);
-                for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
-                    node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
-                            .executes(c -> request(c, size, model, improve))));
+        // /build batch <count> [improve] [model] [size] <description>: `count` builds of the request at once, in a row
+        for (boolean batch : new boolean[]{false, true}) {
+            ArgumentBuilder<ServerCommandSource, ?> base = batch
+                    ? CommandManager.argument("count", IntegerArgumentType.integer(2, MAX_BATCH)) : root;
+            for (boolean improve : new boolean[]{true, false}) {
+                ArgumentBuilder<ServerCommandSource, ?> top = improve ? CommandManager.literal("improve") : base;
+                for (String model : new String[]{"teacher", "agent", "base", "sft", ""}) {
+                    ArgumentBuilder<ServerCommandSource, ?> node = model.isEmpty() ? top : CommandManager.literal(model);
+                    for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
+                        node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
+                                .executes(c -> request(c, size, model, improve, batch))));
+                    }
+                    node.then(CommandManager.argument("description", StringArgumentType.greedyString())
+                            .executes(c -> request(c, config.defaultSize, model, improve, batch)));
+                    if (!model.isEmpty()) top.then(node);
                 }
-                node.then(CommandManager.argument("description", StringArgumentType.greedyString())
-                        .executes(c -> request(c, config.defaultSize, model, improve)));
-                if (!model.isEmpty()) top.then(node);
+                if (improve) base.then(top);
             }
-            if (improve) root.then(top);
+            if (batch) root.then(CommandManager.literal("batch").then(base));
         }
         d.register(root);
         // /refine [teacher] <description>: change the last build; teacher: have Claude write the change,
@@ -301,29 +320,50 @@ public class TextcraftBuild implements ModInitializer {
         return config.serverUrl.replaceAll("/+$", "") + path;
     }
 
-    private static int request(CommandContext<ServerCommandSource> c, String size, String model, boolean improve) throws CommandSyntaxException {
+    private static boolean busy(UUID player) {
+        for (Request r : pending.values()) if (r.id.equals(player)) return true;
+        return false;
+    }
+
+    /** "[2/4] " in front of chat lines about one build of a batch. */
+    private static String tag(Request r) {
+        return r.of > 1 ? "[" + (r.slot + 1) + "/" + r.of + "] " : "";
+    }
+
+    private static int request(CommandContext<ServerCommandSource> c, String size, String model, boolean improve,
+                               boolean batch) throws CommandSyntaxException {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
-        if (pending.containsKey(player.getUuid())) {
+        int count = batch ? IntegerArgumentType.getInteger(c, "count") : 1;
+        if (busy(player.getUuid())) {
             src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
-        Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), player.getBlockPos(),
-                player.getHorizontalFacing(), null);
-        pending.put(r.id, r);
-        src.sendFeedback(() -> Text.literal("Generating a " + size + " build" + (model.isEmpty() ? "" : " with the " + model + " model")
+        src.sendFeedback(() -> Text.literal("Generating " + (count > 1 ? count + " " + size + " builds side by side" : "a " + size + " build")
+                        + (model.isEmpty() ? "" : " with the " + model + " model")
                         + (improve ? ", improving the prompt first" : "") + ": ").formatted(Formatting.GRAY)
                 .append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
 
-        JsonObject body = new JsonObject();
-        body.addProperty("prompt", prompt);
-        body.addProperty("size", size);
-        if (!model.isEmpty()) body.addProperty("model", model);
-        if (improve) body.addProperty("improve", true);
         MinecraftServer server = src.getServer();
-        if (config.stream) startStream(server, r, body);
-        else startPlain(server, r, body);
+        Direction facing = player.getHorizontalFacing();
+        Direction right = facing.rotateYClockwise();
+        int edge = SIZE_EDGE.getOrDefault(size, 32);
+        int pitch = edge + Math.max(4, edge / 4); // a batch stands in a row across the player's view, centred
+        String share = UUID.randomUUID().toString();
+        for (int slot = 0; slot < count; slot++) {
+            BlockPos pos = player.getBlockPos().offset(right, Math.round((slot - (count - 1) / 2f) * pitch));
+            Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), pos, facing, null, slot, count);
+            pending.put(r.key, r);
+            JsonObject body = new JsonObject();
+            body.addProperty("prompt", prompt);
+            body.addProperty("size", size);
+            if (!model.isEmpty()) body.addProperty("model", model);
+            if (improve) body.addProperty("improve", true);
+            if (count > 1) body.addProperty("batch", share); // the server rewrites the prompt once for all of them
+            if (config.stream) startStream(server, r, body);
+            else startPlain(server, r, body);
+        }
         return 1;
     }
 
@@ -343,7 +383,7 @@ public class TextcraftBuild implements ModInitializer {
         ServerCommandSource src = c.getSource();
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
-        if (pending.containsKey(player.getUuid())) {
+        if (busy(player.getUuid())) {
             src.sendError(Text.literal("You already have a build being generated; wait for it, or /build undo to stop it."));
             return 0;
         }
@@ -354,8 +394,8 @@ public class TextcraftBuild implements ModInitializer {
         }
         Built base = last.built;
         String m = model != null ? model : base.model();
-        Request r = new Request(player.getUuid(), prompt, base.size(), m, last.world, player.getBlockPos(), base.facing(), base);
-        pending.put(r.id, r);
+        Request r = new Request(player.getUuid(), prompt, base.size(), m, last.world, player.getBlockPos(), base.facing(), base, 0, 1);
+        pending.put(r.key, r);
         src.sendFeedback(() -> Text.literal("Refining \"" + base.prompt() + "\"" + (m.isEmpty() ? "" : " with the " + m + " model")
                 + ": ").formatted(Formatting.GRAY).append(Text.literal(prompt).formatted(Formatting.WHITE)), false);
 
@@ -379,8 +419,9 @@ public class TextcraftBuild implements ModInitializer {
             r.job.built = new Built(r.base != null ? r.base.prompt() : r.prompt, r.size, r.model,
                     reply.get("program").getAsString(), r.ox, r.oy, r.oz, r.facing, r.desired, r.box);
         r.job.setOpen(false);
-        tell(pl, summary(reply.has("info") ? reply.getAsJsonObject("info") : new JsonObject(), r.desired.size(), r.base != null));
-        if (r.unknown > 0) tell(pl, Text.literal(r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
+        tell(pl, Text.literal(tag(r)).formatted(Formatting.GRAY)
+                .append(summary(reply.has("info") ? reply.getAsJsonObject("info") : new JsonObject(), r.desired.size(), r.base != null)));
+        if (r.unknown > 0) tell(pl, Text.literal(tag(r) + r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
     }
 
     private static void startStream(MinecraftServer server, Request r, JsonObject body) {
@@ -414,12 +455,12 @@ public class TextcraftBuild implements ModInitializer {
             if (!r.cancelled) LOG.warn("build stream ended: {}", e.toString());
         }
         server.execute(() -> { // the stream closed without a final event (server stopped or crashed)
-            if (!r.cancelled && pending.get(r.id) == r) fail(server, r, "the build server closed the connection");
+            if (!r.cancelled && pending.get(r.key) == r) fail(server, r, "the build server closed the connection");
         });
     }
 
     private static void onEvent(MinecraftServer server, Request r, JsonObject ev) {
-        if (r.cancelled || pending.get(r.id) != r) return;
+        if (r.cancelled || pending.get(r.key) != r) return;
         String type = ev.get("type").getAsString();
         switch (type) {
             case "start" -> {
@@ -438,12 +479,12 @@ public class TextcraftBuild implements ModInitializer {
                 r.job.setOpen(true);
                 jobs.add(r.job);
             }
-            case "ready" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("textcraft: GPU ready after "
-                    + Math.round(ev.get("seconds").getAsDouble()) + "s, building…").formatted(Formatting.GREEN));
-            case "prompt" -> tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Improved prompt: ")
-                    .formatted(Formatting.GRAY).append(Text.literal(ev.get("prompt").getAsString()).formatted(Formatting.WHITE)));
+            case "ready" -> { if (r.slot == 0) tell(server.getPlayerManager().getPlayer(r.id), Text.literal("textcraft: GPU ready after "
+                    + Math.round(ev.get("seconds").getAsDouble()) + "s, building…").formatted(Formatting.GREEN)); }
+            case "prompt" -> { if (r.slot == 0) tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Improved prompt: ")
+                    .formatted(Formatting.GRAY).append(Text.literal(ev.get("prompt").getAsString()).formatted(Formatting.WHITE))); }
             case "note" -> tell(server.getPlayerManager().getPlayer(r.id),
-                    Text.literal("textcraft: " + ev.get("text").getAsString()).formatted(Formatting.GRAY));
+                    Text.literal("textcraft: " + tag(r) + ev.get("text").getAsString()).formatted(Formatting.GRAY));
             case "blocks" -> applyDiff(r, ev);
             case "final" -> {
                 if (!ev.get("ok").getAsBoolean()) {
@@ -451,7 +492,7 @@ public class TextcraftBuild implements ModInitializer {
                     fail(server, r, err);
                     return;
                 }
-                pending.remove(r.id);
+                pending.remove(r.key);
                 applyDiff(r, ev);
                 finished(server.getPlayerManager().getPlayer(r.id), r, ev);
             }
@@ -515,26 +556,26 @@ public class TextcraftBuild implements ModInitializer {
     }
 
     private static void unreachable(MinecraftServer server, Request r, Throwable err) {
-        if (pending.get(r.id) != r) return;
+        if (pending.get(r.key) != r) return;
         Throwable cause = err.getCause() != null ? err.getCause() : err;
-        pending.remove(r.id);
+        pending.remove(r.key);
         tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Build server unreachable at " + config.serverUrl
                 + " (" + cause.getClass().getSimpleName() + "). Is `uv run python -m mc.server` running?").formatted(Formatting.RED));
     }
 
     /** Generation failed: take back anything already streamed in and tell the player. */
     private static void fail(MinecraftServer server, Request r, String err) {
-        pending.remove(r.id);
+        pending.remove(r.key);
         r.cancelled = true;
         if (r.job != null) {
             jobs.remove(r.job);
             jobs.add(r.job.undoJob());
         }
         tell(server.getPlayerManager().getPlayer(r.id),
-                Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+                Text.literal(tag(r) + "Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
     }
 
-    private static Text summary(JsonObject info, int placed, boolean refined) {
+    private static net.minecraft.text.MutableText summary(JsonObject info, int placed, boolean refined) {
         StringBuilder msg = new StringBuilder(placed + " blocks");
         if (info.has("bbox")) {
             JsonArray bb = info.getAsJsonArray("bbox");
@@ -567,8 +608,8 @@ public class TextcraftBuild implements ModInitializer {
                 unreachable(server, r, err);
                 return;
             }
-            if (pending.get(r.id) != r) return;
-            pending.remove(r.id);
+            if (pending.get(r.key) != r) return;
+            pending.remove(r.key);
             ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
             try {
                 JsonObject reply = JsonParser.parseString(resp.body()).getAsJsonObject();
@@ -632,11 +673,11 @@ public class TextcraftBuild implements ModInitializer {
     }
 
     private static void placeWhole(ServerPlayerEntity player, Request r, JsonObject resp) {
-        if (resp.has("improved_prompt")) tell(player, Text.literal("Improved prompt: ").formatted(Formatting.GRAY)
+        if (resp.has("improved_prompt") && r.slot == 0) tell(player, Text.literal("Improved prompt: ").formatted(Formatting.GRAY)
                 .append(Text.literal(resp.get("improved_prompt").getAsString()).formatted(Formatting.WHITE)));
         if (!resp.has("ok") || !resp.get("ok").getAsBoolean()) {
             String err = resp.has("error") ? resp.get("error").getAsString() : "unknown error";
-            tell(player, Text.literal("Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+            tell(player, Text.literal(tag(r) + "Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
             return;
         }
         JsonArray pal = resp.getAsJsonArray("palette");
@@ -705,7 +746,8 @@ public class TextcraftBuild implements ModInitializer {
                     desired, new int[]{ox + minX, ox + maxX, oy, oy + maxY, oz + minZ, oz + maxZ});
         }
         jobs.add(job);
-        tell(player, summary(resp.has("info") ? resp.getAsJsonObject("info") : new JsonObject(), build.size(), false));
+        tell(player, Text.literal(tag(r)).formatted(Formatting.GRAY)
+                .append(summary(resp.has("info") ? resp.getAsJsonObject("info") : new JsonObject(), build.size(), false)));
         if (unknown > 0) tell(player, Text.literal(unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
     }
 
@@ -737,16 +779,19 @@ public class TextcraftBuild implements ModInitializer {
     private static int undo(CommandContext<ServerCommandSource> c) throws CommandSyntaxException {
         ServerPlayerEntity player = c.getSource().getPlayerOrThrow();
         UUID id = player.getUuid();
-        Request r = pending.remove(id);
-        if (r != null) { // a build still being generated: stop it, and take back whatever was streamed in
-            r.cancelled = true;
-            Stream<String> lines = r.lines;
-            if (lines != null) lines.close();
-            if (r.job != null) {
-                jobs.remove(r.job);
-                jobs.add(r.job.undoJob());
+        List<Request> mine = pending.values().stream().filter(q -> q.id.equals(id)).toList();
+        if (!mine.isEmpty()) { // builds still being generated (all of a batch): stop them, and take back whatever was streamed in
+            for (Request r : mine) {
+                pending.remove(r.key);
+                r.cancelled = true;
+                Stream<String> lines = r.lines;
+                if (lines != null) lines.close();
+                if (r.job != null) {
+                    jobs.remove(r.job);
+                    jobs.add(r.job.undoJob());
+                }
             }
-            c.getSource().sendFeedback(() -> Text.literal("Stopped: " + r.prompt).formatted(Formatting.GRAY), false);
+            c.getSource().sendFeedback(() -> Text.literal("Stopped: " + mine.get(0).prompt).formatted(Formatting.GRAY), false);
             return 1;
         }
         PlaceJob running = jobs.stream().filter(j -> j.player.equals(id) && !j.label.startsWith("undo ")).findFirst().orElse(null);
@@ -771,12 +816,15 @@ public class TextcraftBuild implements ModInitializer {
 
     private static void tick(MinecraftServer server) {
         long now = System.currentTimeMillis();
+        Set<UUID> told = new HashSet<>();
         for (Request r : pending.values()) { // progress notes while the model works
             if (now - r.lastNotice < 30_000) continue;
             r.lastNotice = now;
+            if (!told.add(r.id)) continue; // one note per player, not one per build of a batch
             long secs = (now - r.startMs) / 1000;
             String hint;
-            if (!r.desired.isEmpty()) hint = ", " + r.desired.size() + " blocks so far";
+            if (r.of > 1) hint = ", " + pending.values().stream().filter(q -> q.id.equals(r.id)).count() + " of " + r.of + " builds still being written";
+            else if (!r.desired.isEmpty()) hint = ", " + r.desired.size() + " blocks so far";
             else if (secs >= 60) hint = "";
             else if (r.model.isEmpty() && ("modal".equals(backend) || backend.isEmpty() && config.stream))
                 hint = " (the first build after a pause also starts the GPU, ~4 min)";
@@ -797,7 +845,7 @@ public class TextcraftBuild implements ModInitializer {
                 } else {
                     Deque<PlaceJob> h = history.computeIfAbsent(job.player, k -> new ArrayDeque<>());
                     h.addFirst(job);
-                    while (h.size() > Math.max(1, config.undoDepth)) h.pollLast();
+                    while (h.size() > Math.max(MAX_BATCH, config.undoDepth)) h.pollLast(); // a whole batch can always be undone
                     int redstone = config.redstoneUpdates ? job.settle() : 0;
                     tell(pl, Text.literal(redstone > 0 ? "Build finished; its redstone is live."
                             : "Build finished.").formatted(Formatting.GREEN));

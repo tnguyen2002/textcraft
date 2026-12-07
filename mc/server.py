@@ -2,10 +2,11 @@
 
 POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|xlarge",
              "model": "default|base|sft|teacher|agent", "improve": false}
-     "model" is optional: "default" (or "base") is the student on the server's backend (the base Qwen3.5-4B,
-     no post-training); "sft" is the student distilled from the teacher (--sft-model, on Modal; sampled with
-     thinking on and no system prompt, and its requests are always rewritten into detailed ones first, as if
-     "improve" were true); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
+     "model" is optional: "default" is the Ministral 3 8B student distilled from the teacher (--default-model,
+     on Modal; it gets a one-line system message, and its requests are always rewritten into detailed ones
+     first, as if "improve" were true, since it was trained on detailed requests); "base" is the base
+     Qwen3.5-4B, no post-training; "sft" is the Qwen3.5-4B student distilled from the same teacher programs
+     (--sft-model; thinking on, no system prompt, requests rewritten too); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
      Anthropic API. Both get the same system prompt and write a program that calls MC-Bench's two functions,
      safeSetBlock and safeFill (dsl/spec.md). A call with an invalid block, block state or option is a
      warning, not an error: it is skipped and the rest of the program runs ("warnings" in the reply).
@@ -22,6 +23,8 @@ POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|x
      Coordinates follow dsl/spec.md: +x east, +z south, +y up, y = 0 is the first layer above the ground.
      Sizes are the build's maximum edge: 16, 32, 64, and 128 for xlarge. An xlarge program runs on a
      128×128×128 grid (the others on 64×64×64) and the request tells the model so.
+     "batch": "<any id>" (optional): requests sent with the same id and prompt are builds of one batch (the
+     mod's /build batch) and share one prompt rewrite, so they differ only in what the model wrote.
      "refine": {"program": ..., "prompt": ...} changes an earlier build instead of making a new one:
      "program" is the program a previous reply returned and "prompt" the request it was written for, and
      the request's own "prompt" is the change wanted. The model is shown the earlier program and writes
@@ -39,6 +42,15 @@ POST /build/stream (same body) -> newline-delimited JSON events, sent while the 
      executed in the sandbox and the change in the build is sent
   {"type": "final", "ok": true, "set": [...], "remove": [...], "info": {...}, "notes": ...}
      the last diff, to the chosen candidate (usually the streamed one), or {"type": "final", "ok": false, ...}
+POST /build/batch {"requests": [{"prompt": ..., "size": ..., "model": ..., "improve": ..., "samples": 1}, ...],
+                   "size": ..., "model": ..., "improve": ..., "samples": 1}
+     Many builds in one call, made at the same time (on Modal the GPU samples them together). Each request
+     takes the /build fields; the top-level "size", "model", "improve" and "samples" are the defaults for
+     requests that leave them out, and a request may be just a prompt string. "samples": k makes k separate
+     builds of that request. At most MAX_BATCH builds per call.
+  -> {"ok": true, "results": [{"index": i, "sample": j, "prompt": ..., <the /build reply>}, ...],
+      "info": {"builds": ..., "ran": ..., "seconds": ..., "cost_usd": ...}}
+     in request order; a build that failed has "ok": false and its error, and the rest still come back.
 POST /gpu {"on": true|false} -> keep one GPU container running until turned off (or until --gpu-max-idle
   minutes pass without a build), or let it scale to zero again
 POST /warm {"wait": false} -> starts the model's GPU container in the background (the mod calls it when you join
@@ -77,7 +89,9 @@ import re
 import threading
 import time
 import traceback
+import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -204,19 +218,31 @@ def with_system(messages: list[dict]) -> list[dict]:
     return [{"role": "system", "content": SYSTEM}, *messages]
 
 
+# The system message of a distilled student whose chat template would otherwise add its own default (Ministral's
+# is long and has the date in it): the same line in its training rows (programs.build_sft --system) and here.
+STUDENT_SYSTEM = ("You write Minecraft builds as Python programs. Reply with a short plan (Parts, Layout, Palette, "
+                  "Details, and Mechanism when one is asked for), then the complete program in one ```python block.")
+
+
 class ModalBackend:
     name = "modal"
 
-    def __init__(self, model: str = "", think: bool = False, system: bool = True, improve: bool = False) -> None:
+    def __init__(self, model: str = "", think: bool = False, system: bool | str = True,
+                 improve: bool = False) -> None:
         """model: a checkpoint on the Modal volume or a hub id ("" = the deployed default, the base model).
-        think / system: sample with thinking on / send the system prompt. The distilled student was trained with
-        thinking on, no system prompt and detailed requests, so it takes think=True, system=False and
-        improve=True (every request is first rewritten into a detailed one, as its training prompts were)."""
+        think: sample with thinking on. system: True sends the build system prompt (the function reference),
+        False none, a string that message. improve: every request is first rewritten into a detailed one.
+        The distilled students were trained on detailed requests and without the function reference: the Qwen
+        one takes think=True, system=False, improve=True; the Ministral one, whose plan is plain text before
+        the code, think=False, system=STUDENT_SYSTEM, improve=True."""
         import modal
 
         cls = modal.Cls.from_name("textcraft-build", "Builder")
         self.builder = cls(model=model, think=think) if model or think else cls()
-        self.wrap = with_system if system else list
+        if isinstance(system, str):
+            self.wrap = lambda messages: [{"role": "system", "content": system}, *messages]
+        else:
+            self.wrap = with_system if system else list
         self.improve = improve
 
     def generate(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int) -> dict:
@@ -609,6 +635,7 @@ class Builder:
         self.temp, self.min_p, self.max_tokens = temp, min_p, max_tokens
         self.gpu_on, self.gpu_max_idle, self.last_used = False, gpu_max_idle, time.time()
         self.gpu_lock = threading.Lock()
+        self.shared, self.shared_lock = {}, threading.Lock()  # rewrites shared by the builds of one batch
 
     def set_gpu(self, on: bool) -> str:
         with self.gpu_lock:
@@ -638,17 +665,29 @@ class Builder:
                 self.made[model] = self.make[model]()
             return self.made[model]
 
-    def improve(self, prompt: str, size: str) -> tuple[str, float]:
+    def improve(self, prompt: str, size: str, share: str | None = None) -> tuple[str, float]:
+        """The rewritten prompt and what the rewrite cost. Requests with the same `share` key (the builds of
+        one batch) get one rewrite: the first makes it, the others wait for it and pay nothing."""
         if self.improver is None:
             raise RuntimeError("this server has no prompt improver")
-        return self.improver(prompt.strip(), size, SIZES[size])
+        if not share:
+            return self.improver(prompt.strip(), size, SIZES[size])
+        with self.shared_lock:
+            slot = self.shared.setdefault((share, prompt.strip(), size), {"lock": threading.Lock()})
+            while len(self.shared) > 200:  # oldest first
+                self.shared.pop(next(iter(self.shared)))
+        with slot["lock"]:
+            if "prompt" in slot:
+                return slot["prompt"], 0.0
+            slot["prompt"], cost = self.improver(prompt.strip(), size, SIZES[size])
+            return slot["prompt"], cost
 
     def build(self, prompt: str, size: str, model: str = "default", improve: bool = False,
-              refine: dict | None = None) -> dict:
+              refine: dict | None = None, share: str | None = None) -> dict:
         if refine:  # one pass on top of the earlier program: no prompt rewrite, no review loop
             model, improve = "teacher" if model == "agent" else model, False
         if model == "agent":  # the same loop as when streaming; return what its final event describes
-            events = list(self.agent_stream(prompt, size, improve=improve))
+            events = list(self.agent_stream(prompt, size, improve=improve, share=share))
             final, improved = events[-1], next((e["prompt"] for e in events if e["type"] == "prompt"), None)
             out = {k: v for k, v in final.items() if k not in ("type", "set", "remove", "_build")}
             return {**out, **(final.get("_build") or {}), **({"improved_prompt": improved} if improved else {})}
@@ -663,7 +702,7 @@ class Builder:
         gen = load = 0.0
         extra = {}
         if improve:
-            rec["prompt"], cost = self.improve(prompt, size)
+            rec["prompt"], cost = self.improve(prompt, size, share)
             messages = [{"role": "user", "content": request_text(rec)}]
             extra = {"improved_prompt": rec["prompt"]}
         for _ in range(self.tries):
@@ -684,6 +723,19 @@ class Builder:
         return {"ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:], **extra,
                 "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
 
+    def build_batch(self, items: list[dict], workers: int = 16) -> list[dict]:
+        """Run build(**item) for every item at the same time (at most `workers` at once) and return the replies
+        in order. A build that raises becomes {"ok": False, "error": ...}; the others are not affected."""
+        def one(item: dict) -> dict:
+            try:
+                return self.build(**item)
+            except Exception as e:  # noqa: BLE001 - one failed build must not lose the batch
+                traceback.print_exc()
+                return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
+
+        with ThreadPoolExecutor(max(1, min(workers, len(items)))) as pool:
+            return list(pool.map(one, items))
+
     def _info(self, backend, model, size, build, tried, t0, cold, load, gen, cost, res=None,
               base=None) -> dict:
         blocks = build["blocks"]
@@ -697,12 +749,12 @@ class Builder:
                 **({"refined": True} if base else {})}
 
     def build_stream(self, prompt: str, size: str, min_interval: float = 0.4, model: str = "default",
-                     improve: bool = False, refine: dict | None = None):
+                     improve: bool = False, refine: dict | None = None, share: str | None = None):
         """Yield the /build/stream events (see the module docstring)."""
         if refine:
             model, improve = "teacher" if model == "agent" else model, False
         if model == "agent":
-            yield from self.agent_stream(prompt, size, min_interval, improve)
+            yield from self.agent_stream(prompt, size, min_interval, improve, share)
             return
         backend = self.backend_for(model)
         n = getattr(backend, "n", self.n)
@@ -718,7 +770,7 @@ class Builder:
         gen = load = 0.0
         sent: dict = dict(base["map"]) if base else {}  # what the client has now
         if improve:
-            rec["prompt"], cost = self.improve(prompt, size)
+            rec["prompt"], cost = self.improve(prompt, size, share)
             messages = [{"role": "user", "content": request_text(rec)}]
             yield {"type": "prompt", "prompt": rec["prompt"]}
 
@@ -772,7 +824,8 @@ class Builder:
                "set": put, "remove": gone,
                "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
 
-    def agent_stream(self, prompt: str, size: str, min_interval: float = 0.4, improve: bool = False):
+    def agent_stream(self, prompt: str, size: str, min_interval: float = 0.4, improve: bool = False,
+                     share: str | None = None):
         """The review loop ("model": "agent") as /build/stream events.
 
         Round 0 writes a program (streamed in live). Each later round shows the model a render of the current
@@ -790,7 +843,7 @@ class Builder:
         t0, cost, gen, tried, errors = time.time(), 0.0, 0.0, 0, []
         sent: dict = {}
         if improve:
-            rec["prompt"], cost = self.improve(prompt, size)
+            rec["prompt"], cost = self.improve(prompt, size, share)
             yield {"type": "prompt", "prompt": rec["prompt"]}
         messages = [{"role": "user", "content": request_text(rec)}]
         best, rounds, stamp = None, [], time.strftime("%Y%m%d-%H%M%S")
@@ -893,6 +946,33 @@ class Builder:
                "warnings": warning_lines(res), "info": info, "rounds": rounds, "_build": build}
 
 
+MAX_BATCH = 64  # builds per /build/batch call
+
+
+def parse_request(req, defaults: dict | None = None) -> dict:
+    """The fields of one build request -> Builder.build's arguments. Raises ValueError with the message for
+    the caller. `defaults` (a batch's top-level fields) fill in what the request leaves out."""
+    if isinstance(req, str):
+        req = {"prompt": req}
+    if not isinstance(req, dict):
+        raise ValueError("a request is an object with a \"prompt\", or a prompt string")
+    req = {**(defaults or {}), **req}
+    prompt = str(req.get("prompt", "")).strip()
+    if not prompt:
+        raise ValueError("empty prompt")
+    model = str(req.get("model") or "default").lower()
+    if model not in MODELS:
+        raise ValueError(f"unknown model {model!r}: use one of {', '.join(MODELS)}")
+    refine = req.get("refine")
+    if refine is not None:
+        if not isinstance(refine, dict) or not str(refine.get("program") or "").strip():
+            raise ValueError('"refine" needs the "program" of the build to refine')
+        refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
+    return {"prompt": prompt[:1000], "size": str(req.get("size", "medium")).lower(), "model": model,
+            "improve": bool(req.get("improve")), "refine": refine,
+            "share": str(req["batch"])[:80] if req.get("batch") else None}
+
+
 def make_handler(builder: Builder):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # chunked responses for /build/stream
@@ -917,14 +997,15 @@ def make_handler(builder: Builder):
             self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
 
-        def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None) -> None:
+        def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None,
+                    share: str | None = None) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             improved = None
             try:
-                for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine):
+                for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine, share=share):
                     self._chunk({k: v for k, v in ev.items() if k not in ("_build", "rounds")})
                     if ev["type"] == "prompt":
                         improved = ev["prompt"]
@@ -939,6 +1020,47 @@ def make_handler(builder: Builder):
                 self._chunk({"type": "final", "ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+
+        def _batch(self, raw: bytes) -> None:
+            try:
+                try:
+                    body = json.loads(raw or b"{}")
+                    if not isinstance(body, dict) or not isinstance(body.get("requests"), list) or not body["requests"]:
+                        raise ValueError('"requests" must be a non-empty list')
+                    defaults = {k: body[k] for k in ("size", "model", "improve") if k in body}
+                    items, where = [], []
+                    for i, req in enumerate(body["requests"]):
+                        try:
+                            args = parse_request(req, defaults)
+                            k = int((req.get("samples") if isinstance(req, dict) else None) or body.get("samples") or 1)
+                        except (ValueError, TypeError) as e:
+                            raise ValueError(f"request {i}: {e}") from None
+                        if k < 1:
+                            raise ValueError(f"request {i}: \"samples\" must be at least 1")
+                        if k > 1 and not args["share"]:  # the samples of one request share a prompt rewrite
+                            args["share"] = uuid.uuid4().hex
+                        items += [args] * k
+                        where += [(i, j) for j in range(k)]
+                    if len(items) > MAX_BATCH:
+                        raise ValueError(f"{len(items)} builds asked for; at most {MAX_BATCH} per call")
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                t0 = time.time()
+                print(f"[batch] {len(items)} builds from {len(body['requests'])} requests", flush=True)
+                results = []
+                for (i, j), args, out in zip(where, items, builder.build_batch(items)):
+                    log_build(args["prompt"], args["size"], args["model"], out, out.get("improved_prompt"),
+                              args["refine"])
+                    out.pop("rounds", None)
+                    results.append({"index": i, "sample": j, "prompt": args["prompt"], **out})
+                info = {"builds": len(results), "ran": sum(bool(r["ok"]) for r in results),
+                        "seconds": round(time.time() - t0, 1),
+                        "cost_usd": round(sum((r.get("info") or {}).get("cost_usd", 0.0) for r in results), 4)}
+                print(f"[batch] -> {json.dumps(info)}", flush=True)
+                self._send(200, {"ok": True, "results": results, "info": info})
+            except Exception as e:
+                traceback.print_exc()
+                self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
 
         def do_POST(self) -> None:
             path = self.path.rstrip("/")
@@ -963,30 +1085,24 @@ def make_handler(builder: Builder):
                 except Exception as e:
                     traceback.print_exc()
                     return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
+            if path == "/build/batch":
+                return self._batch(raw)
             if path not in ("/build", "/build/stream"):
                 return self._send(404, {"ok": False, "error": "not found"})
             try:
-                req = json.loads(raw or b"{}")
-                prompt = str(req.get("prompt", "")).strip()
-                if not prompt:
-                    return self._send(400, {"ok": False, "error": "empty prompt"})
-                size = str(req.get("size", "medium")).lower()
-                model = str(req.get("model") or "default").lower()
-                if model not in MODELS:
-                    return self._send(400, {"ok": False, "error": f"unknown model {model!r}: use one of {', '.join(MODELS)}"})
-                improve = bool(req.get("improve"))
-                refine = req.get("refine")
-                if refine is not None:
-                    if not isinstance(refine, dict) or not str(refine.get("program") or "").strip():
-                        return self._send(400, {"ok": False, "error": '"refine" needs the "program" of the build to refine'})
-                    refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
+                try:
+                    args = parse_request(json.loads(raw or b"{}"))
+                except ValueError as e:  # includes malformed JSON
+                    return self._send(400, {"ok": False, "error": str(e)})
+                prompt, size, model, improve, refine, share = (
+                    args[k] for k in ("prompt", "size", "model", "improve", "refine", "share"))
                 print(f"[build{'/stream' if path.endswith('stream') else ''}] {size}, {model} model"
                       f"{', improved prompt' if improve and not refine else ''}"
                       f"{', refining ' + repr(refine['prompt']) if refine else ''}: {prompt}", flush=True)
                 if path == "/build/stream":
-                    return self._stream(prompt[:1000], size, model, improve, refine)
-                out = builder.build(prompt[:1000], size, model, improve, refine)
-                log_build(prompt[:1000], size, model, out, out.get("improved_prompt"), refine)
+                    return self._stream(prompt, size, model, improve, refine, share)
+                out = builder.build(prompt, size, model, improve, refine, share)
+                log_build(prompt, size, model, out, out.get("improved_prompt"), refine)
                 out.pop("rounds", None)
                 print(f"[build] -> ok={out['ok']} {json.dumps(out.get('info'))}", flush=True)
                 self._send(200, out)
@@ -1016,8 +1132,11 @@ def main() -> None:
                     help="reply length limit; the base model often needs more than 6,000 to finish a program")
     ap.add_argument("--gpu-max-idle", type=float, default=30,
                     help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
+    ap.add_argument("--default-model", default="checkpoints/sft_v3_ministral8b",
+                    help='the distilled Ministral student for "model": "default": a checkpoint dir on the Modal '
+                         'volume (Modal backend only; with --backend mlx the default is the MLX model)')
     ap.add_argument("--sft-model", default="checkpoints/sft_v3_r2",
-                    help='the distilled student for "model": "sft": a checkpoint dir on the Modal volume')
+                    help='the distilled Qwen student for "model": "sft": a checkpoint dir on the Modal volume')
     ap.add_argument("--teacher-model", default="claude-opus-5-5",
                     help='Claude model for "model": "teacher" requests and for "improve": true')
     ap.add_argument("--improve-model", default=IMPROVE_MODEL,
@@ -1033,9 +1152,9 @@ def main() -> None:
             ap.error("--backend mlx needs --mlx-model")
         backend = MLXBackend(args.mlx_model)
     else:
-        backend = ModalBackend()
+        backend = ModalBackend(args.default_model, system=STUDENT_SYSTEM, improve=True)
     builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens, args.gpu_max_idle * 60,
-                      models={"base": lambda: backend,
+                      models={"base": (lambda: backend) if args.backend == "mlx" else ModalBackend,
                               "sft": lambda: ModalBackend(args.sft_model, think=True, system=False, improve=True),
                               "teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
                               "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,

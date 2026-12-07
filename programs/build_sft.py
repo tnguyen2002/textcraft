@@ -8,12 +8,16 @@ conversation in Halo's SFT format:
 
 The teacher's visible plan (Parts / Layout / Palette / Details / Mechanism) becomes the student's reasoning:
 Qwen's chat template lifts the <think> block out of the content and renders it as the turn's thinking, so the
-student is trained, and must be sampled, with thinking on. --no-plan writes the program alone (thinking off).
-No system prompt: the SFT'd student writes programs without the spec in context. The user turn is exactly
+student is trained, and must be sampled, with thinking on. --plan plain keeps the plan as ordinary text before
+the code block (the teacher's own reply shape), for models whose chat template has no thinking block
+(Ministral); --plan none writes the program alone. No function reference in context: the SFT'd student writes
+programs without the spec. --system adds one short system message to every row (Ministral's template otherwise
+inserts its long default one, with the date in it); sample with the same message (STUDENT_SYSTEM). The user turn is exactly
 mc.server.request_text, so sampling matches training. A small held-out split is written for eval loss.
 
 Usage:
     uv run python -m programs.build_sft data/programs/opus_low_v3.jsonl --out data/sft/sft_v3
+    uv run python -m programs.build_sft data/programs/opus_low_v3.jsonl --out data/sft/sft_v3_plain --plan plain --system
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import random
 from collections import Counter
 from pathlib import Path
 
-from mc.server import request_text
+from mc.server import STUDENT_SYSTEM, request_text  # the system message of rows built with --system
 
 
 def plan_of(reply: str) -> str:
@@ -32,9 +36,11 @@ def plan_of(reply: str) -> str:
     return reply.split("```", 1)[0].strip()
 
 
-def assistant_text(plan: str, program: str) -> str:
+def assistant_text(plan: str, program: str, how: str = "think") -> str:
     code = f"```python\n{program.strip()}\n```"
-    return f"<think>\n{plan}\n</think>\n\n{code}" if plan else code
+    if not plan or how == "none":
+        return code
+    return f"<think>\n{plan}\n</think>\n\n{code}" if how == "think" else f"{plan}\n\n{code}"
 
 
 def main() -> None:
@@ -42,7 +48,9 @@ def main() -> None:
     ap.add_argument("run", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--keep-skipped", action="store_true", help="keep programs with skipped building calls")
-    ap.add_argument("--no-plan", action="store_true", help="program only, for a student with thinking off")
+    ap.add_argument("--plan", choices=["think", "plain", "none"], default="think",
+                    help="where the teacher's plan goes: a <think> block, plain text before the code, or nowhere")
+    ap.add_argument("--system", action="store_true", help="start every row with STUDENT_SYSTEM")
     ap.add_argument("--val", type=int, default=200, help="rows held out for eval loss")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -55,13 +63,13 @@ def main() -> None:
             dropped["did not run"] += 1
         elif not args.keep_skipped and (r["attempts"][-1]["stats"].get("warnings") or 0) > 0:
             dropped["skipped calls"] += 1
-        elif not args.no_plan and (not plan or "</think>" in plan):
+        elif args.plan != "none" and (not plan or "</think>" in plan):
             dropped["no plan"] += 1
         else:
             rows.append({"id": r["id"], "kind": r.get("kind") or r["category"], "size": r["size"],
-                         "prompt": [{"role": "user", "content": request_text(r)},
-                                    {"role": "assistant",
-                                     "content": assistant_text("" if args.no_plan else plan, r["program"])}]})
+                         "prompt": [*([{"role": "system", "content": STUDENT_SYSTEM}] if args.system else []),
+                                    {"role": "user", "content": request_text(r)},
+                                    {"role": "assistant", "content": assistant_text(plan, r["program"], args.plan)}]})
     random.Random(args.seed).shuffle(rows)
     val, train = rows[: args.val], rows[args.val:]
     args.out.mkdir(parents=True, exist_ok=True)

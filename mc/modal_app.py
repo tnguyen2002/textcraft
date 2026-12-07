@@ -1,4 +1,7 @@
-"""Serve the student on Modal for the in-game /build command: the base Qwen3.5-4B and the distilled one.
+"""Serve the students on Modal for the in-game /build command: the base Qwen3.5-4B and the distilled ones.
+
+Builder(model="checkpoints/sft_v3_ministral8b") is the Ministral 3 8B student, the build server's default: its
+plan is plain text before the code, so thinking stays off, and the caller sends its one-line system message.
 
 Builder() is the base model, which writes programs for the two-function API (dsl/spec.md) from the system prompt
 alone, with thinking off. Builder(model="checkpoints/sft_v3_r2", think=True) is the student distilled from the
@@ -58,6 +61,7 @@ def resolve(model: str) -> str:
 
 @app.cls(image=image, gpu=GPU, volumes={"/vol": volume}, timeout=15 * 60, scaledown_window=SCALEDOWN,
          max_containers=1)
+@modal.concurrent(max_inputs=64)  # vLLM batches requests that arrive together (the server's /build/batch)
 class Builder:
     model: str = modal.parameter(default="")  # a hub id or a checkpoint dir on the volume; "" = TEXTCRAFT_BUILD_MODEL
     think: bool = modal.parameter(default=False)  # sample with thinking on (for the distilled student)

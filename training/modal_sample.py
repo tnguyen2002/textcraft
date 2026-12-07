@@ -5,7 +5,8 @@ thinking off (no system prompt, the same user turn as training), samples --n com
 writes one row per prompt with all completions to --out locally. --think samples with thinking on, for a
 student trained on plan-then-program rows (programs.build_sft): each sample is then "<plan>\n</think>\n\n```python...".
 --system puts the build system prompt (the function reference) first, for the base model, which only knows the
-building functions from it. Each row also gets "finish": why each sample stopped ("stop", or "length" when it hit --max-tokens).
+building functions from it. --student-system puts programs.build_sft.STUDENT_SYSTEM first instead, for a
+student trained with --system (Ministral). Each row also gets "finish": why each sample stopped ("stop", or "length" when it hit --max-tokens).
 
 The checkpoint is a directory on the Modal volume `textcraft` (e.g. checkpoints/sft_v1), or a hub id.
 
@@ -51,13 +52,16 @@ def sample(model: str, messages: list[list[dict]], n: int, temp: float, min_p: f
 
 @app.local_entrypoint()
 def main(model: str, prompts: str, out: str, n: int = 2, temp: float = 1.0, min_p: float = 0.05,
-         max_tokens: int = 12288, seed: int = 0, think: bool = False, system: bool = False) -> None:
+         max_tokens: int = 12288, seed: int = 0, think: bool = False, system: bool = False, student_system: bool = False) -> None:
     from mc.server import request_text, with_system
+    from programs.build_sft import STUDENT_SYSTEM
 
     rows = [json.loads(l) for l in open(prompts)]
     messages = [[{"role": "user", "content": request_text(r)}] for r in rows]
     if system:
         messages = [with_system(m) for m in messages]
+    if student_system:  # the one-line system message of rows built with programs.build_sft --system (Ministral)
+        messages = [[{"role": "system", "content": STUDENT_SYSTEM}, *m] for m in messages]
     got = sample.remote(model, messages, n, temp, min_p, max_tokens, seed, think)
     texts, finish = [[t for t, _ in g] for g in got], [[f for _, f in g] for g in got]
     Path(out).parent.mkdir(parents=True, exist_ok=True)

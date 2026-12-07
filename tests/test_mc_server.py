@@ -367,3 +367,39 @@ def test_a_malformed_edit_block_is_rejected_not_pasted_into_the_program():
     bad = "<<<<<<< SEARCH\na = 1\n=======\na = 2\n=======\nb = 1\n>>>>>>> REPLACE"
     out, why = apply_edits("a = 1\nb = 1\n", parse_edits(bad))
     assert out is None and "malformed" in why
+
+
+def test_batch_endpoint_returns_every_build_in_order(tmp_path, monkeypatch):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    import mc.server as S
+
+    monkeypatch.setattr(S, "BUILD_LOG", tmp_path / "builds.jsonl")
+    builder = Builder(Fake([GOOD]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(builder))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def post(body):
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/build/batch",
+                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    try:
+        code, out = post({"size": "small", "requests": ["a hut", {"prompt": "a hut", "samples": 2}]})
+        assert code == 200 and out["info"] == {**out["info"], "builds": 3, "ran": 3}
+        assert [(r["index"], r["sample"]) for r in out["results"]] == [(0, 0), (1, 0), (1, 1)]
+        assert all(r["ok"] and r["blocks"] and r["info"]["size"] == "small" for r in out["results"])
+        assert len((tmp_path / "builds.jsonl").read_text().splitlines()) == 3
+        assert post({"requests": []})[0] == 400
+        assert post({"requests": [{"prompt": "a hut", "model": "nope"}]})[0] == 400
+        assert post({"requests": ["a hut"], "samples": S.MAX_BATCH + 1})[0] == 400
+    finally:
+        server.shutdown()
