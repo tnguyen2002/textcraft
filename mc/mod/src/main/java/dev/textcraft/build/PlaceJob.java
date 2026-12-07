@@ -85,10 +85,11 @@ public class PlaceJob {
             if (!world.isInBuildLimit(op.pos())) continue;
             BlockState old = world.getBlockState(op.pos());
             BlockEntity oldBe = world.getBlockEntity(op.pos());
-            if (old == op.state() && op.nbt() == null) continue;
+            // recorded even when unchanged: an animation changes these positions later, and undo must put them back
             if (record && seen.add(op.pos())) {
                 replaced.add(new Op(op.pos(), old, oldBe == null ? null : oldBe.createNbtWithIdentifyingData()));
             }
+            if (old == op.state() && op.nbt() == null) continue;
             if (oldBe != null) Clearable.clear(oldBe); // no item drops from replaced containers
             world.setBlockState(op.pos(), op.state(), FLAGS);
             if (op.nbt() != null) {
