@@ -84,7 +84,7 @@ public class TextcraftBuild implements ModInitializer {
         final String prompt, size;
         final Built base; // /refine: the build being changed (null for /build)
         final String label; // names the job in /build undo
-        final String model; // "" for the server's default (the student), "teacher" or "agent"
+        final String model; // "" for the server's default (the student), "teacher", "agent", "base" or "sft"
         final ServerWorld world;
         final BlockPos pos;
         final Direction facing;
@@ -152,13 +152,15 @@ public class TextcraftBuild implements ModInitializer {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
         }));
-        // /build [improve] [teacher|agent] [small|medium|large|xlarge] <description>
+        // /build [improve] [teacher|agent|base|sft] [small|medium|large|xlarge] <description>
+        //   base: the student before training; sft: the student distilled from the teacher (its requests
+        //   are always rewritten into detailed ones first, as its training prompts were)
         //   improve: an LLM first rewrites the description into a more detailed one
         //   no model word: the server's student model; teacher: Claude; agent: Claude, which is then shown
         //   renders of its build and revises it
         for (boolean improve : new boolean[]{true, false}) {
             var top = improve ? CommandManager.literal("improve") : root;
-            for (String model : new String[]{"teacher", "agent", ""}) {
+            for (String model : new String[]{"teacher", "agent", "base", "sft", ""}) {
                 var node = model.isEmpty() ? top : CommandManager.literal(model);
                 for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
                     node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())

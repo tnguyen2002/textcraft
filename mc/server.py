@@ -1,9 +1,11 @@
 """Local build server for the Minecraft /build command.
 
 POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|xlarge",
-             "model": "default|teacher|agent", "improve": false}
-     "model" is optional: "default" is the student on the server's backend (the base Qwen3.5-4B, no
-     post-training); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
+             "model": "default|base|sft|teacher|agent", "improve": false}
+     "model" is optional: "default" (or "base") is the student on the server's backend (the base Qwen3.5-4B,
+     no post-training); "sft" is the student distilled from the teacher (--sft-model, on Modal; sampled with
+     thinking on and no system prompt, and its requests are always rewritten into detailed ones first, as if
+     "improve" were true); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
      Anthropic API. Both get the same system prompt and write a program that calls MC-Bench's two functions,
      safeSetBlock and safeFill (dsl/spec.md). A call with an invalid block, block state or option is a
      warning, not an error: it is skipped and the rest of the program runs ("warnings" in the reply).
@@ -139,7 +141,7 @@ def load_base(refine: dict, change: str, grid: int) -> dict:
             "time_limit": 2 * time_limit_of(grid)}
 
 
-MODELS = ("default", "teacher", "agent")
+MODELS = ("default", "base", "sft", "teacher", "agent")
 EDIT_FORMAT = """<<<<<<< SEARCH
 (lines copied exactly from the current program, indentation included)
 =======
@@ -205,13 +207,20 @@ def with_system(messages: list[dict]) -> list[dict]:
 class ModalBackend:
     name = "modal"
 
-    def __init__(self) -> None:
+    def __init__(self, model: str = "", think: bool = False, system: bool = True, improve: bool = False) -> None:
+        """model: a checkpoint on the Modal volume or a hub id ("" = the deployed default, the base model).
+        think / system: sample with thinking on / send the system prompt. The distilled student was trained with
+        thinking on, no system prompt and detailed requests, so it takes think=True, system=False and
+        improve=True (every request is first rewritten into a detailed one, as its training prompts were)."""
         import modal
 
-        self.builder = modal.Cls.from_name("textcraft-build", "Builder")()
+        cls = modal.Cls.from_name("textcraft-build", "Builder")
+        self.builder = cls(model=model, think=think) if model or think else cls()
+        self.wrap = with_system if system else list
+        self.improve = improve
 
     def generate(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int) -> dict:
-        r = self.builder.generate.remote(with_system(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+        r = self.builder.generate.remote(self.wrap(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
                                          seed=random.randrange(2**31))  # vLLM's default seed repeats builds
         secs = r["gen_seconds"] + r["load_seconds"]
         r["cost_usd"] = round(secs * GPU_PRICE.get(r["gpu"], GPU_PRICE["H100"]), 4)
@@ -235,7 +244,7 @@ class ModalBackend:
 
     def stream(self, messages: list[dict], n: int, temp: float, min_p: float, max_tokens: int, accept=None):
         """Yield {"texts", "stream_index", "done"}; candidate 0 is the one shown live."""
-        for r in self.builder.generate_stream.remote_gen(with_system(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
+        for r in self.builder.generate_stream.remote_gen(self.wrap(messages), n=n, temp=temp, min_p=min_p, max_tokens=max_tokens,
                                                          seed=random.randrange(2**31)):
             r["stream_index"] = 0
             if r["done"]:
@@ -645,6 +654,7 @@ class Builder:
             return {**out, **(final.get("_build") or {}), **({"improved_prompt": improved} if improved else {})}
         backend = self.backend_for(model)
         n = getattr(backend, "n", self.n)
+        improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
         base = load_base(refine, rec["prompt"], grid_of(rec["max_edge"])) if refine else None
@@ -696,6 +706,7 @@ class Builder:
             return
         backend = self.backend_for(model)
         n = getattr(backend, "n", self.n)
+        improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else "medium"
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
         grid = grid_of(rec["max_edge"])
@@ -1001,9 +1012,12 @@ def main() -> None:
     ap.add_argument("--tries", type=int, default=2, help="batches before giving up")
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.05)
-    ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--max-tokens", type=int, default=12288,
+                    help="reply length limit; the base model often needs more than 6,000 to finish a program")
     ap.add_argument("--gpu-max-idle", type=float, default=30,
                     help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
+    ap.add_argument("--sft-model", default="checkpoints/sft_v3_r2",
+                    help='the distilled student for "model": "sft": a checkpoint dir on the Modal volume')
     ap.add_argument("--teacher-model", default="claude-opus-5-5",
                     help='Claude model for "model": "teacher" requests and for "improve": true')
     ap.add_argument("--improve-model", default=IMPROVE_MODEL,
@@ -1021,7 +1035,9 @@ def main() -> None:
     else:
         backend = ModalBackend()
     builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens, args.gpu_max_idle * 60,
-                      models={"teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
+                      models={"base": lambda: backend,
+                              "sft": lambda: ModalBackend(args.sft_model, think=True, system=False, improve=True),
+                              "teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
                               "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
                                                              system=AGENT_SYSTEM)},
                       improver=PromptImprover(args.improve_model), agent_rounds=args.agent_rounds,

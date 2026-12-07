@@ -39,3 +39,15 @@ data/sft/*/val.jsonl
 # browser automation scratch
 .playwright-mcp/
 data/prompts/v2/train_rewritten_only.jsonl
+
+# eval runs: the samples are kept; executed rows and builds are re-creatable (training/eval_samples.py)
+data/eval/*_builds/
+data/eval/base_4b*.jsonl
+data/eval/sft_v3*.jsonl
+!data/eval/*_samples.jsonl
+
+# built mod jar (mc/mod: ./gradlew build)
+mc/mod/textcraft-build-*.jar
+
+# sampling logs (they carry local paths)
+training/logs/*_sample.log

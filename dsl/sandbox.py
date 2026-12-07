@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from . import blocks as B
 from .api import DSLError, DSLLimit, Grid
 
-MAX_SOURCE_CHARS = 20_000
+MAX_SOURCE_CHARS = 40_000  # room for a 12,288-token reply (mc.server --max-tokens)
 
 _ALLOWED_NODES = (
     ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For, ast.While, ast.If, ast.Break,

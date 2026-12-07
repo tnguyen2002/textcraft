@@ -1,6 +1,9 @@
-"""Serve the student on Modal for the in-game /build command: the base Qwen3.5-4B, with no post-training.
+"""Serve the student on Modal for the in-game /build command: the base Qwen3.5-4B and the distilled one.
 
-The student writes programs for the two-function API (dsl/spec.md) from the system prompt alone; the SFT and
+Builder() is the base model, which writes programs for the two-function API (dsl/spec.md) from the system prompt
+alone, with thinking off. Builder(model="checkpoints/sft_v3_r2", think=True) is the student distilled from the
+teacher (training/modal_sft.py): it was trained on plan-then-program replies, so it is sampled with thinking on,
+and the caller sends it no system prompt. Each (model, think) pair gets its own container. The earlier SFT and
 DPO checkpoints on the volume were trained on the earlier DSL and no longer match it.
 
 A Modal class that loads the model into vLLM once per container and samples n programs per request.
@@ -17,8 +20,7 @@ Settings (environment variables at deploy time):
     TEXTCRAFT_BUILD_SCALEDOWN  idle seconds before the container shuts down (default 120)
 """
 
-from __future__ import annotations
-
+# no `from __future__ import annotations` here: modal.parameter() needs the real types of model and think
 import inspect
 import os
 import time
@@ -57,13 +59,16 @@ def resolve(model: str) -> str:
 @app.cls(image=image, gpu=GPU, volumes={"/vol": volume}, timeout=15 * 60, scaledown_window=SCALEDOWN,
          max_containers=1)
 class Builder:
+    model: str = modal.parameter(default="")  # a hub id or a checkpoint dir on the volume; "" = TEXTCRAFT_BUILD_MODEL
+    think: bool = modal.parameter(default=False)  # sample with thinking on (for the distilled student)
+
     @modal.enter()
     def load(self) -> None:
         from vllm import AsyncEngineArgs, AsyncLLMEngine
 
         t0 = time.time()
         self.engine = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(
-            model=resolve(os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=16384,  # the system prompt (the API reference) + a 6144-token program
+            model=resolve(self.model or os.environ["TEXTCRAFT_BUILD_MODEL"]), dtype="bfloat16", max_model_len=24576,  # the system prompt (the API reference, ~4,200 tokens) + a 12,288-token reply
             gpu_memory_utilization=0.85, limit_mm_per_prompt={"image": 0, "video": 0}))
         self.load_seconds = time.time() - t0
         self.fresh = True
@@ -74,7 +79,7 @@ class Builder:
             tok = self.engine.get_tokenizer()
             self.tokenizer = await tok if inspect.isawaitable(tok) else tok
         return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                                  enable_thinking=False)  # thinking off, as in training
+                                                  enable_thinking=self.think)  # as the model was trained
 
     async def _stream(self, messages, n, temp, min_p, max_tokens, seed, every):
         from vllm import SamplingParams
@@ -96,7 +101,7 @@ class Builder:
 
     @modal.method()
     async def generate_stream(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,
-                              max_tokens: int = 6144, seed: int | None = None, every: float = 0.3):
+                              max_tokens: int = 12288, seed: int | None = None, every: float = 0.3):
         """Sample n replies to one chat, yielding the texts so far about every `every` seconds.
 
         Each update: {"texts": [...], "tokens": [...], "done": bool}; the last (done) one adds timings."""
@@ -110,7 +115,7 @@ class Builder:
 
     @modal.method()
     async def generate(self, messages: list[dict], n: int = 3, temp: float = 1.0, min_p: float = 0.05,
-                       max_tokens: int = 6144, seed: int | None = None) -> dict:
+                       max_tokens: int = 12288, seed: int | None = None) -> dict:
         """Sample n replies to one chat and return them when all are done."""
         final = None
         async for final in self._stream(messages, n, temp, min_p, max_tokens, seed, every=1e9):
