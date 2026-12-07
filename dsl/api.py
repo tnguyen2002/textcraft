@@ -157,12 +157,19 @@ class Grid:
         return [i for i, b in enumerate(self.palette) if b is not None and pred(b)]
 
     def _two_tall(self) -> None:
-        # a lower half written out (`iron_door[half=lower]`) with nothing above it: the program placed the door
+        def free(name: str, above: str | None) -> bool:
+            """May the upper half of `name` go where `above` is? A plant only grows into empty space. A door
+            takes the place of whatever is there, since programs fill the wall and then set the door at the
+            bottom, and a door with a wall block for its top half is never what was meant; only another
+            door (a half the program wrote itself) is left alone."""
+            return above is None or (name.endswith("_door") and not B.split(above)[0].endswith("_door"))
+
+        # a lower half written out (`iron_door[half=lower]`) without its upper half: the program placed the door
         # once at the bottom, as told, but named the half, so its upper half is still missing
         lower = self._ids_where(lambda b: B.is_two_tall(B.split(b)[0]) and B.split(b)[1].get("half") == "lower")
         for x, y, z in np.argwhere(np.isin(self.idx, lower)) if lower else []:
-            if y + 1 < self.size and self.palette[self.idx[x, y + 1, z]] is None:
-                name, props = B.split(self.palette[self.idx[x, y, z]])
+            name, props = B.split(self.palette[self.idx[x, y, z]])
+            if y + 1 < self.size and free(name, self.palette[self.idx[x, y + 1, z]]):
                 self.idx[x, y + 1, z] = self._block(B.join(name, {**props, "half": "upper"}))
         ids = self._ids_where(lambda b: B.is_two_tall(B.split(b)[0]) and "half" not in B.split(b)[1])
         if not ids:
@@ -177,7 +184,7 @@ class Grid:
             self.idx[x, y, z] = self._block(B.join(name, {**props, "half": "lower"}))
             if y + 1 < self.size:
                 above = self.palette[self.idx[x, y + 1, z]]
-                if above is None or above == B.join(name, props):
+                if above == B.join(name, props) or free(name, above):
                     self.idx[x, y + 1, z] = self._block(B.join(name, {**props, "half": "upper"}))
                     done_upper.add((x, y + 1, z))
 

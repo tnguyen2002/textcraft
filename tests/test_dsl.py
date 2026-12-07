@@ -132,12 +132,25 @@ def test_explicit_halves_untouched():
 def test_explicit_lower_half_alone_gets_its_upper_half():
     g = Grid(8)
     g.safeSetBlock(2, 0, 2, "iron_door[facing=north,half=lower,hinge=left]")
-    g.safeSetBlock(4, 0, 4, "oak_door[half=lower]")
-    g.safeSetBlock(4, 1, 4, "stone")
     g.finalize()
     b = g.to_build()
     assert at(b, 2, 1, 2) == "iron_door[facing=north,half=upper,hinge=left]"
-    assert at(b, 4, 0, 4) == "oak_door[half=lower]" and at(b, 4, 1, 4) == "stone"   # nothing is overwritten
+
+
+def test_door_set_into_a_filled_wall_replaces_the_block_above_it():
+    g = Grid(8)
+    g.safeFill(0, 0, 2, 7, 3, 2, "stone_bricks")                                    # the wall first, then the doors
+    g.safeSetBlock(1, 0, 2, "oak_door", {"blockStates": {"facing": "south"}})
+    g.safeSetBlock(3, 0, 2, "spruce_door[facing=south,half=lower,hinge=right]")
+    g.safeSetBlock(5, 0, 2, "iron_door[half=lower]")                                # a half the program wrote stays
+    g.safeSetBlock(5, 1, 2, "iron_door[half=upper,open=true]")
+    g.safeSetBlock(6, 0, 2, "sunflower")                                            # a plant does not eat the wall
+    g.finalize()
+    b = g.to_build()
+    assert at(b, 1, 1, 2) == "oak_door[facing=south,half=upper]"
+    assert at(b, 3, 1, 2) == "spruce_door[facing=south,half=upper,hinge=right]"
+    assert at(b, 5, 1, 2) == "iron_door[half=upper,open=true]"
+    assert at(b, 6, 1, 2) == "stone_bricks" and at(b, 1, 2, 2) == "stone_bricks"
 
 
 def test_pane_and_fence_connections():
