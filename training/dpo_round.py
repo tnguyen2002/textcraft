@@ -18,6 +18,7 @@ tokens. --max-fail-frac caps the share of "one failed" pairs so format errors do
 
 Usage:
     uv run python -m training.dpo_round prompts data/dpo/r1 --n 4000 --exclude data/sft/sft_v1/train.jsonl
+    uv run python -m training.dpo_round prompts data/dpo/m1 --n 2500 --source data/prompts/v2/train_detailed.jsonl --mix dataset
     uv run python -m training.dpo_round pairs data/dpo/r1
     modal run training/modal_dpo.py --round r1 --out dpo_r1        # trains checkpoints/sft_v1 on the pairs
 """
@@ -33,7 +34,8 @@ from collections import Counter
 from pathlib import Path
 
 from dsl import execute_many
-from programs.generate import extract_program, stratified_sample, user_message
+from programs.generate import extract_program, stratified_sample
+from mc.server import grid_of, request_text, time_limit_of
 from render.client import render_builds
 
 
@@ -46,7 +48,10 @@ def cmd_prompts(args) -> None:
         if prev.parent != Path(args.round):
             used |= {json.loads(l)["id"] for l in prev.open()}
     rows = [r for r in map(json.loads, open(args.source)) if r["id"] not in used]
-    sample = stratified_sample(rows, args.n, args.seed)
+    if args.mix == "dataset":  # a plain random sample keeps the source's own mixture (prompt set v2's kinds and sizes)
+        sample = random.Random(args.seed).sample(rows, min(args.n, len(rows)))
+    else:  # even over (category, size) groups
+        sample = stratified_sample(rows, args.n, args.seed)
     out = Path(args.round) / "prompts.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(r) + "\n" for r in sample))
@@ -66,10 +71,15 @@ def cmd_pairs(args) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     cost = {"score": 0.0, "pair": 0.0}
 
-    # 1. execute + filter every candidate
+    # 1. execute + filter every candidate, each on its request's grid (64, or 128 for xlarge)
     cands = [(r, k, t) for r in rows for k, t in enumerate(r["samples"])]
     programs = [extract_program(t) or "" for _, _, t in cands]
-    results = execute_many(programs)
+    grids = [grid_of(r.get("max_edge", 64)) for r, _, _ in cands]
+    results = [None] * len(cands)
+    for grid in sorted(set(grids)):
+        idx = [i for i, g in enumerate(grids) if g == grid]
+        for i, res in zip(idx, execute_many([programs[i] for i in idx], size=grid, time_limit=time_limit_of(grid))):
+            results[i] = res
     status: dict[tuple[str, int], str] = {}
     reasons = Counter()
     for (r, k, _), prog, res in zip(cands, programs, results):
@@ -198,7 +208,8 @@ def cmd_pairs(args) -> None:
     with (rd / "dpo.jsonl").open("w") as f:
         for r, c, x in pairs:
             f.write(json.dumps({"id": r["id"],
-                                "prompt": [{"role": "user", "content": user_message(r)}],
+                                "prompt": ([{"role": "system", "content": r["system"]}] if r.get("system") else [])
+                                          + [{"role": "user", "content": request_text(r)}],
                                 "chosen": [{"role": "assistant", "content": r["samples"][c]}],
                                 "rejected": [{"role": "assistant", "content": r["samples"][x]}]}) + "\n")
     cand_status = Counter(status.values())
@@ -220,6 +231,8 @@ def main() -> None:
     p.add_argument("--source", default="data/prompts/train.jsonl")
     p.add_argument("--exclude", nargs="*", default=[])
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mix", choices=("even", "dataset"), default="even",
+                   help="even over (category, size) groups, or the source's own mixture")
     q = sub.add_parser("pairs")
     q.add_argument("round")
     q.add_argument("--judge", default="z-ai/glm-5.3-flash")
