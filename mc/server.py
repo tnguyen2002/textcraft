@@ -60,7 +60,7 @@ Backends:
            repo's .env).
 
     uv run python -m mc.server                      # Modal backend on http://127.0.0.1:8765
-    uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
+    uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/qwen3.5-4b-mlx
 """
 
 from __future__ import annotations

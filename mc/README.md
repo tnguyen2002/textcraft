@@ -36,7 +36,7 @@ all, at **~$4.29/hour whether you build or not**. `/build gpu off` lets it stop 
 off when you close the world, and by the server after 30 min without a build (`--gpu-max-idle`), and the
 server resets it to off when it starts. The server prints each request's time and cost.
 
-The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (bf16, measured Dec 3 2026), with no cold start once the server has loaded the model at startup.
+The MLX backend runs on your Mac and costs nothing: a small build (3 candidates) took 65 s here (DPO r3 in bf16, measured Dec 3 2026; the base model is the same size), with no cold start once the server has loaded the model at startup.
 
 ## Setup
 
@@ -61,16 +61,17 @@ Options: `--n 1` candidate per try (the default; with `--n 3` three are sampled 
 passes the quality filters wins, at the cost of sometimes swapping the build you watched for another at the end),
 `--tries 2` batches before giving up, `--port`, `--host 0.0.0.0` to let other machines on your network use it.
 
-**Local MLX backend (free, no Modal):** download the MLX model from Hugging Face (~8.4 GB) and point the server at it:
+**Local MLX backend (free, no Modal):** download an MLX copy of the base Qwen3.5-4B from Hugging Face (~9 GB) and
+point the server at it:
 
 ```bash
-uv run hf download tnguyen2002/textcraft-qwen3.5-4b-mlx --local-dir ~/textcraft-models/dpo_r3-mlx
-uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
+uv run hf download mlx-community/Qwen3.5-4B-bf16 --local-dir ~/textcraft-models/qwen3.5-4b-mlx
+uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/qwen3.5-4b-mlx
 ```
 
-The full bf16 model is [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b). To make a
-quantized MLX copy (~2× smaller and faster, not evaluated for quality), download it and run
-`uv run python -m mlx_lm convert --hf-path <download dir> --mlx-path <out dir> -q --q-bits 8`.
+`mlx-community/Qwen3.5-4B-8bit` is about half the size and faster (not evaluated for quality). The DPO r3 models on
+Hugging Face (`tnguyen2002/textcraft-qwen3.5-4b[-mlx]`) write the earlier DSL and don't work with this server; they
+need the code at commit [`ac23ff3`](https://github.com/tnguyen2002/textcraft/tree/ac23ff3).
 
 ### 2. Minecraft + Fabric + the mod
 

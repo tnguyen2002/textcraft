@@ -2,7 +2,7 @@
 
 Text → Minecraft build model, post-trained with VLM-judged preferences (2 candidates per prompt → judge picks the better one from 5 rendered views each → DPO). The full design is in [PLAN.md](PLAN.md).
 
-**Model weights (Hugging Face):** [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b) (bf16, for vLLM/transformers) and [tnguyen2002/textcraft-qwen3.5-4b-mlx](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) (MLX, for Apple Silicon). Both are DPO round 3 on Qwen3.5-4B.
+**Earlier trained model (Hugging Face):** DPO round 3 on Qwen3.5-4B, [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b) (bf16) and [tnguyen2002/textcraft-qwen3.5-4b-mlx](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) (MLX). It writes the earlier 10-function DSL, so it only works with the code at commit [`ac23ff3`](https://github.com/tnguyen2002/textcraft/tree/ac23ff3), not with this branch.
 
 ## Status
 

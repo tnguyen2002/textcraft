@@ -126,15 +126,15 @@ your last build. See the cost table in [README.md](README.md#what-a-build-costs-
 
 ### Option B: MLX on an Apple Silicon Mac (free, slower)
 
-A small build takes about a minute, and no Modal account is needed. Download the MLX model from
-[Hugging Face](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) once (~8.4 GB), then start the server:
+A small build takes about a minute, and no Modal account is needed. Download an MLX copy of the base Qwen3.5-4B
+from [Hugging Face](https://huggingface.co/mlx-community/Qwen3.5-4B-bf16) once (~9 GB), then start the server:
 
 ```bash
-uv run hf download tnguyen2002/textcraft-qwen3.5-4b-mlx --local-dir ~/textcraft-models/dpo_r3-mlx
+uv run hf download mlx-community/Qwen3.5-4B-bf16 --local-dir ~/textcraft-models/qwen3.5-4b-mlx
 ```
 
 ```bash
-uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/dpo_r3-mlx
+uv run python -m mc.server --backend mlx --mlx-model ~/textcraft-models/qwen3.5-4b-mlx
 ```
 
 ### Check that the server is up
