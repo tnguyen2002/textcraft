@@ -11,7 +11,7 @@ Goal: a model that takes a text prompt ("a mossy stone watchtower with a spiral 
 Don't have the LLM write world files (`.mca` region files / NBT) directly. They're binary, huge, and unforgiving. Use a layered approach instead:
 
 ```
-prompt ──► LLM ──► build program (Python DSL) ──► sandboxed executor ──► voxel grid (blocks[x,y,z])
+prompt ──► LLM ──► build program (Python + build API) ──► sandboxed executor ──► voxel grid (blocks[x,y,z])
                                                                            │
                                          ┌─────────────────────────────────┼───────────────────┐
                                          ▼                                 ▼                   ▼
@@ -21,20 +21,38 @@ prompt ──► LLM ──► build program (Python DSL) ──► sandboxed ex
 
 **Why code instead of raw block lists:** builds are highly repetitive (walls, floors, pillars, roofs). A 40×40×30 house is about 10k blocks as a list but about 40 lines as code. Code gives shorter outputs, structural regularity for free, and lets you start from a strong code-pretrained base model.
 
-### The DSL (small, safe, deterministic)
+### The build API (two functions, safe, deterministic)
+
+**Decision (Dec 6, 2026): the model calls two functions, `safeSetBlock` and `safeFill`**, the helpers MC-Bench gives
+its models (wrappers over Minecraft's `/setblock` and `/fill`). They replaced the earlier ten-function DSL
+(`place`, `fill`, `walls`, `clear`, `line`, `cylinder`, `sphere`, `dome`, `roof_gable`). The model-facing reference
+is `dsl/spec.md`; the implementation is `dsl/api.py`.
+
 ```python
-# The model emits only calls to this API plus plain Python (loops, math, variables).
-fill(x1, y1, z1, x2, y2, z2, block, hollow=False)
-place(x, y, z, block, facing=None, half=None)   # stairs/slabs/doors need states
-line(x1, y1, z1, x2, y2, z2, block)
-cylinder(cx, cy, cz, r, h, block, hollow=False)
-sphere(cx, cy, cz, r, block, hollow=False)
-roof_gable(x1, z1, x2, z2, y, block, axis="x")
-clear(x1, y1, z1, x2, y2, z2)
+# The model emits only calls to these two functions plus plain Python (loops, math, variables, def).
+safeSetBlock(x, y, z, blockType, options=None)            # one block
+safeFill(x1, y1, z1, x2, y2, z2, blockType, options=None) # a box with inclusive corners
+# options: {"blockStates": {"facing": "south"}, "mode": ..., "replaceFilter": "stone"}
+# mode: "replace" (default; with replaceFilter only blocks of that type), "destroy", "keep" (only empty
+#       positions), "outline" (the 6 faces), "hollow" (the 6 faces, interior becomes air)
 ```
-- Fixed bounding box, e.g. **64×64×64** (configurable), y=0 is ground.
-- Restricted block palette to start (~150 common building blocks plus key block states). Expand later.
-- Executor: run in a subprocess with no imports, a time limit (2 s), and a block-count cap. Use RestrictedPython or AST whitelisting. Any exception means the sample is invalid.
+- There are no shape helpers. Walls, roofs, circles, spheres and domes are written with loops and `def`, so
+  programs carry more of the geometry themselves than with the old helpers.
+- Block states go in the block string (`"oak_stairs[facing=east]"`) or in `options["blockStates"]`. Auto
+  states still apply: panes, bars, fences and walls connect, and doors and tall plants get their upper half.
+- **An invalid block name, block state or option is a warning, not an error:** that call is skipped and the
+  rest of the program runs. Python errors (syntax, a bad helper call) and a program that places nothing still
+  fail it.
+- Grid **64×64×64**, y=0 is the first layer above the ground; **128×128×128** for the `xlarge` size.
+- Minecraft Java 1.20.1 block IDs (`dsl/blocks_1_20_1.json`); fire, portals and technical blocks are refused.
+  Redstone is documented (`dsl/spec.md` § Redstone) and works once placed in the game (the mod updates each
+  redstone part after placing).
+- Executor: run in a subprocess with no imports, a time limit (2 s), and a block-count cap, with AST
+  whitelisting.
+
+**Consequence:** every program written for the ten-function DSL (the teacher programs, SFT sets, DPO pairs and
+eval builds of §5 and §8) no longer executes. They were removed from `data/` (still in git history at commit
+`ac23ff3`), and the SFT and DPO checkpoints write the old DSL. Phases 2–4 have to be redone on the new API (§5).
 
 ### Export to Minecraft
 - `.schem` (Sponge schematic) via `nbtlib` or `mcschematic`, pasted with WorldEdit. This is the simplest path.
@@ -71,6 +89,11 @@ The judge should see builds the way a player would: real textures, block models 
 | 4 | DPO: one round on the SFT model | DPO policy |
 | 5 | Evaluation and export | win rates, demos, `.schem` files |
 
+**Status (Dec 6, 2026):** phases 0–4 were completed on the ten-function DSL (DPO r3 beat SFT 59% / 63%, §5).
+After the switch to the two-function API (§1), phase 0 and phase 3 (renderer, judge, filters) carry over
+unchanged, phase 1 has a new prompt set (v2, §4), and phases 2 and 4 (SFT data, SFT, DPO) have to be rerun.
+Until then the in-game `/build` serves the untrained Qwen3.5-4B with `dsl/spec.md` in its system prompt.
+
 ---
 
 ## 4. Phase 1: LLM-generated prompts
@@ -79,7 +102,7 @@ Generate with a strong LLM from a **combinatorial taxonomy** so prompts stay div
 
 - **Category:** house, tower, castle, bridge, ship, statue/creature, tree, vehicle, temple, farm, shop, ruin, lighthouse, windmill, furniture-scale object, …
 - **Style:** medieval, Japanese, modern, steampunk, desert, nordic, fantasy, sci-fi, rustic, gothic, …
-- **Size:** small (≤16³), medium (≤32³), large (≤64³)
+- **Size:** small (≤16³), medium (≤32³), large (≤64³), and since v2 xlarge (≤128³)
 - **Detail and constraints:** materials ("dark oak and cobblestone"), features ("two floors, balcony, chimney"), counts ("three towers"), colors.
 - **Phrasing:** terse ("red barn") to verbose (3–4 sentences).
 
@@ -89,15 +112,42 @@ Then:
   - **Split (Dec 3, 2026):** `data/eval/prompts200.jsonl` (200) is the **validation** set, used to compare checkpoints between rounds. `data/eval/test300.jsonl` (the other 300) is the **test** set: untouched by training, model selection and judge validation. Run it only for the final evaluation, with both GLM-5.3 Flash and the Qwen3.8-27B referee.
 - Tag each prompt with its taxonomy metadata so you can slice results later ("DPO helped houses but hurt creatures").
 
+**Prompt set v2 (Dec 6, 2026), for the distillation rerun on the new API:** `data/prompts/v2/` has 9,765 train and
+450 eval prompts (train and eval never share a prompt). It mixes six kinds (`prompts/taxonomy.py` `MIX_V2`,
+assembled by `prompts/build_mix.py`):
+
+| kind | train | what it is |
+|---|---|---|
+| scene | 3,500 | a subject in a setting at a moment, read as one composition (large, xlarge) |
+| structure | 2,500 | the v1 kind: a building or object, drawn from the deduplicated v1 pool |
+| terrain | 1,000 | a build led by its landform (large, xlarge) |
+| creature | 1,000 | a creature or statue as the whole build |
+| redstone | 1,000 | a working mechanism the player operates, in a casing |
+| player | 765 | what a player types in chat: a well-known build, a landmark, a myth, a common base or room; casual, terse or short |
+
+By size: 994 small, 1,938 medium, 4,372 large, 2,461 xlarge. Phrasing: terse, short, detailed and constrained
+(about 30/30/25/15%). The v1 validation and test splits (`data/eval/prompts200.jsonl`, `data/eval/test300.jsonl`)
+are still in the repo.
+
 ---
 
 ## 5. Phase 2: cold-start SFT (don't skip this)
 
 DPO only *re-ranks* behavior the model already has. If both candidates crash or are random blobs, the judge's preference carries almost no signal. You need a policy that already produces valid, roughly on-prompt builds most of the time.
 
+> **Rerun needed (Dec 6, 2026):** the zero-shot trial, teacher choice, SFT v1 and DPO results in this section and
+> §8 were all measured on the ten-function DSL. Their programs no longer run under the two-function API (§1) and
+> were removed from `data/` (in git history at `ac23ff3`); the checkpoints (`checkpoints/sft_v1`, `dpo_r3`) write
+> the old DSL. They stay below as a record of what worked. On the new API: pick the teacher (pilot below), generate
+> SFT data from prompt set v2 (§4), SFT, then one DPO round (§8). Not started yet.
+>
+> **Base model on the new API, zero-shot:** the in-game `/build` serves the untrained Qwen3.5-4B with `dsl/spec.md`
+> as its system prompt. Of four small builds tried on Dec 6, 2026, two passed the filters, one came back empty and
+> one had no program that ran (invalid block names and states, a syntax error). Not measured at scale yet.
+
 **Policy / base model (decided): Qwen3.5-4B** (`lmstudio-community/Qwen3.5-4B-MLX-4bit` for zero-shot; full-precision weights for SFT). This one model is post-trained and generates the DPO candidates: it samples the 2 candidate builds per prompt, the judge compares them, and DPO updates it. A large open-weight model is the teacher for cold-start SFT data and judge-validation builds (see §5); it never generates candidates. Chosen over 8B for a faster loop and full fine-tuning on the Mac (~60 GB with Adam); expect it to need DPO more, since 100–200-line spatial programs are hard at this size. Picked over Granite 4.1 3B by a zero-shot run on the 100 trial prompts (below). Scale to ~8B only once the loop works; nothing else changes.
 
-**Step 4 result (zero-shot, 100 prompts, temp 0.7, min_p 0.05, no thinking):**
+**Step 4 result (ten-function DSL; zero-shot, 100 prompts, temp 0.7, min_p 0.05, no thinking):**
 
 | Model | Executed | Passed filters | Tokens/prompt | Notes |
 |---|---|---|---|---|
@@ -110,6 +160,21 @@ Picked Qwen3.5-4B: more programs run, the ones that run resemble the prompt, and
 1. For each training prompt, have the **teacher** write a DSL program (give it the API docs plus 3–5 example programs, which can themselves be LLM-written and filtered).
 
 **Teacher (decided): a large open-weight model, not Claude.** We don't distill from Claude. **Chosen: DeepSeek V4.1 Flash** (`deepseek/deepseek-v4.1-flash-1017` on OpenRouter, $0.02 in / $0.20 out per 1M tokens): a sparse MoE with ~552B backbone parameters (~748B including its memory parameters) and only 8B/16B active per token, so it's strong and cheap. Confirm its license allows training on outputs before the SFT run. Validate it with the same 100-prompt trial used for Opus (execution rate, filter pass rate, renders); if quality falls clearly short, GLM-5.3 is the fallback. An earlier 100-build Opus trial was deleted; no Claude-written programs are kept anywhere in the data. Run the trial through a hosted OpenAI-compatible API. For the ~10k run, use the API or self-host with vLLM on GPU credits, whichever is cheaper per 1k programs.
+
+   **Teacher pilot on the new API (Dec 6, 2026, `data/pilot/teachers_v1`, `programs/pilot_teachers.py`):** 50 v2
+   prompts, one reply each, no repair round:
+
+   | Teacher | Ran | Passed filters | Median time | Cost for 50 |
+   |---|---|---|---|---|
+   | Claude Opus 5.5, low effort | 50 | 50 | 23 s | $3.05 |
+   | Claude Opus 5.5, medium effort | 49 | 49 | 81 s | $9.33 |
+   | Muse Spark (open weights, OpenRouter) | 46 | 45 | 23 s | $1.17 |
+   | DeepSeek V4.1 Flash (the v1 teacher) | 44 | 44 | 225 s | $0.82 |
+
+   Side-by-side renders: `data/pilot/teachers_v1/index.html`. **Open decision:** the teacher for the rerun is not
+   chosen. The v1 decision above (an open-weight teacher, no distilling from Claude) still stands unless it is
+   changed; the pilot and `programs/generate.py` (Claude and Message Batches backends) now include Claude, so
+   decide before the SFT data run.
 2. Execute → keep only programs that run, hit a block count within the size bounds, and pass sanity filters (§7).
 3. Render → score each with the VLM judge (absolute 1–10 rubric score) → keep the top ~50–60%.
 
@@ -119,7 +184,7 @@ Picked Qwen3.5-4B: more programs run, the ones that run resemble the prompt, and
 
 ---
 
-**SFT data run (decided, Dec 2026):** DeepSeek with reasoning **off** (`--effort none`), providers pinned to FP8/FP4 (native precision), ~25k train prompts → filters → judge score → keep the best ~10k. Measured on 20–50 train prompts:
+**SFT data run (ten-function DSL, decided Dec 2026):** DeepSeek with reasoning **off** (`--effort none`), providers pinned to FP8/FP4 (native precision), ~25k train prompts → filters → judge score → keep the best ~10k. Measured on 20–50 train prompts:
 
 | Setting | $/1k programs | Executed | Passed filters |
 |---|---|---|---|
@@ -133,11 +198,11 @@ Reasoning-off builds are slightly simpler on some prompts but comparable overall
 
 ---
 
-**SFT v1 result (Dec 3, 2026):** 10k DeepSeek programs (reasoning off, $5.29) → 8,238 passed filters → GLM 1–10 scores ($2.08) → top 60% (score ≥ 6) = 4,942 rows. Halo full fine-tune of Qwen3.5-4B, 2 epochs, lr 1e-5, one Modal B200: 15 min of training, loss 0.68 → 0.28, eval loss 0.345. On the 100 eval prompts (temp 0.7, min_p 0.05, no system prompt): **93% executed, 87% passed filters** (untrained: 12% / 6%), ~1.7k tokens per reply. Builds now resemble the prompts and often the teacher's (`render/out/sft_v1_comparison.jpg`). Phase 2 exit criteria met.
+**SFT v1 result (ten-function DSL, Dec 3, 2026):** 10k DeepSeek programs (reasoning off, $5.29) → 8,238 passed filters → GLM 1–10 scores ($2.08) → top 60% (score ≥ 6) = 4,942 rows. Halo full fine-tune of Qwen3.5-4B, 2 epochs, lr 1e-5, one Modal B200: 15 min of training, loss 0.68 → 0.28, eval loss 0.345. On the 100 eval prompts (temp 0.7, min_p 0.05, no system prompt): **93% executed, 87% passed filters** (untrained: 12% / 6%), ~1.7k tokens per reply. Builds now resemble the prompts and often the teacher's (`render/out/sft_v1_comparison.jpg`). Phase 2 exit criteria met.
 
 ---
 
-**DPO rounds run before the one-round decision (Dec 3, 2026), 200 eval prompts, GLM pairwise both orders:**
+**DPO rounds run before the one-round decision (ten-function DSL, Dec 3, 2026), 200 eval prompts, GLM pairwise both orders:**
 
 | Model | Executed | Passed filters | vs SFT (win rate) | Notes |
 |---|---|---|---|---|
@@ -155,7 +220,7 @@ Round 4 takeaway: two variants both lose to r3 (45%, 44%), so iterative DPO with
 
 **Final test (300 locked prompts, sampling cap 6,144):** SFT and DPO r3 both execute 90% / pass filters 81%. DPO r3 beats SFT **59% under GLM-5.3 Flash** (97–41 when both valid, 43–43 when only one is valid) and **63% under the independent Qwen3.8-27B referee** (118–40 when both valid), so the gain is not specific to the training judge.
 
-Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r3 is the best checkpoint (`checkpoints/dpo_r3` on the Modal volume `textcraft`). Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
+Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r3 is the best checkpoint on the ten-function DSL (`checkpoints/dpo_r3` on the Modal volume `textcraft`; public as `tnguyen2002/textcraft-qwen3.5-4b` on Hugging Face, run with the code at `ac23ff3`). Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
 
 ---
 
@@ -232,7 +297,8 @@ These also become eval metrics.
 **Decision (Dec 4, 2026): DPO is a single round on top of the SFT warm start, not iterative rounds.** Candidates
 are sampled from the SFT model, judged, and turned into pairs, and the SFT model is trained once on them with
 itself as the frozen reference. Rounds 2–4 below were run before this decision and are kept as a record; they
-cost more and regressed as often as they helped (r2 and both r4 variants lost ground).
+cost more and regressed as often as they helped (r2 and both r4 variants lost ground). All rounds so far were on
+the ten-function DSL; on the two-function API (§1) the round runs on the new SFT model once it exists.
 
 ```
 prompts = sample fresh train prompts (not used for SFT)
@@ -336,9 +402,16 @@ Keep data formats backend-neutral (chat-format SFT JSONL; `{prompt, chosen, reje
 4. **Week 4:** the DPO round end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
 5. **Weeks 5–6:** n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size (each a single DPO round on the SFT model).
 
+Weeks 1–4 were done on the ten-function DSL. **Next, on the two-function API (§1):** choose the teacher (§5 pilot),
+generate and filter SFT data from prompt set v2, SFT Qwen3.5-4B to the Phase 2 exit criteria, then the DPO round
+and the final test with both judges.
+
 ## 13. Biggest risks
 
 - **Judge quality** is the ceiling of the whole system. Spend the time on judge validation; with no human labels, biases shared by all VLM judges are the main blind spot.
 - **Reward hacking:** size inflation, decorative noise that VLMs like. Mitigate with filters, monitoring, and a held-out judge.
 - **Code validity collapse during DPO:** mitigate with the NLL term, conservative LR, and tracking execution rate.
+- **Longer programs on the two-function API:** with no shape helpers, roofs, walls and curves are loops, and
+  xlarge builds use a 128³ grid. Watch reply length against the 6,144-token sampling cap (replies were cut off at
+  4,096 on the old DSL) and the 16,384-token context of the serving model.
 - **Rendering legibility:** if the judge can't tell builds apart from the images, nothing downstream works. Validate that the judge can reliably pick a gold build over a degraded version first, as a sanity test.
