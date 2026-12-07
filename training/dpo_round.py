@@ -4,7 +4,7 @@ pairs into preference data.
   prompts   pick --n training prompts not used for SFT (or by other runs under data/dpo/) -> <round>/prompts.jsonl
             (then sample from the SFT model on Modal: training/modal_sample.py --model checkpoints/sft_v1
              ... --out <round>/samples.jsonl)
-  pairs     execute both candidates, run the filters, render, judge the survivors pairwise in both orders,
+  pairs     execute both candidates, render, judge the survivors pairwise in both orders,
             and write <round>/dpo.jsonl in Halo's DPO format plus <round>/stats.json
 
 Pair rules (PLAN.md §8):
@@ -33,7 +33,6 @@ from collections import Counter
 from pathlib import Path
 
 from dsl import execute_many
-from filters import check_build
 from programs.generate import extract_program, stratified_sample, user_message
 from render.client import render_builds
 
@@ -81,13 +80,8 @@ def cmd_pairs(args) -> None:
             status[key] = "error"
             reasons[f"exec: {res['error']['type']}"] += 1
         else:
-            chk = check_build(res["build"], r["max_edge"], res["stats"].get("clipped", 0))
-            if chk["pass"]:
-                status[key] = "ok"
-                (builds_dir / f"{r['id']}_{k}.json").write_text(json.dumps(res["build"]))
-            else:
-                status[key] = "filtered"
-                reasons.update(f"filter: {x.split(':')[0][:40]}" for x in chk["reasons"])
+            status[key] = "ok"
+            (builds_dir / f"{r['id']}_{k}.json").write_text(json.dumps(res["build"]))
 
     def valid(r: dict) -> list[int]:
         return [k for k in range(len(r["samples"])) if status.get((r["id"], k)) == "ok"]

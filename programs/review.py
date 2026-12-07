@@ -14,7 +14,6 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from filters import check_build
 from render.client import render_builds
 
 
@@ -35,11 +34,11 @@ def main() -> None:
         row["attempts"] = len(r["attempts"])
         if r["ok"]:
             build = json.loads((builds_dir / f"{r['id']}.json").read_text())
-            res = check_build(build, r["max_edge"], r["attempts"][-1]["stats"].get("clipped", 0))
-            row.update(passed=res["pass"], reasons=res["reasons"], metrics=res["metrics"])
-            for reason in res["reasons"]:
-                reasons[_reason_key(reason)] += 1
-            if build["blocks"]:  # empty builds fail the filters and can't be rendered
+            # "passed" = it ran and placed blocks; there are no geometric filters any more
+            row.update(passed=bool(build["blocks"]), reasons=[] if build["blocks"] else ["empty"], metrics={})
+            if not build["blocks"]:
+                reasons["empty"] += 1
+            if build["blocks"]:  # empty builds can't be rendered
                 to_render.append(builds_dir / f"{r['id']}.json")
         else:
             row.update(passed=False, reasons=[f"execution: {r['attempts'][-1]['error']['type']}"], metrics={})
@@ -52,7 +51,7 @@ def main() -> None:
     n = len(out_rows)
     n_exec = sum(r["executed"] for r in out_rows)
     n_pass = sum(r["passed"] for r in out_rows)
-    print(f"{n} prompts: {n_exec} executed ({n_exec / n:.0%}), {n_pass} passed filters ({n_pass / n:.0%})")
+    print(f"{n} prompts: {n_exec} executed ({n_exec / n:.0%}), {n_pass} ran and placed blocks ({n_pass / n:.0%})")
     for size in ("small", "medium", "large"):
         p, f = by_size[(size, True)], by_size[(size, False)]
         if p + f:

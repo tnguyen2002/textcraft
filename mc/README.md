@@ -58,7 +58,7 @@ curl -s -X POST localhost:8765/build -H 'Content-Type: application/json' -d '{"p
 ```
 
 Options: `--n 1` candidate per try (the default; with `--n 3` three are sampled in parallel and the first that
-passes the quality filters wins, at the cost of sometimes swapping the build you watched for another at the end),
+runs is used, so the build you watched is swapped for another only if it failed),
 `--tries 2` batches before giving up, `--port`, `--host 0.0.0.0` to let other machines on your network use it.
 
 **Local MLX backend (free, no Modal):** download an MLX copy of the base Qwen3.5-4B from Hugging Face (~9 GB) and
@@ -129,7 +129,7 @@ the build server running:
   server runs the program so far in the sandbox and sends the change, so you watch the build go up (the
   floor first, then walls, roof, details). Parts can change or vanish mid-way when the program carves out or
   replaces earlier blocks, as it often does. With the default `--n 1` what you watch is the build you get. With `--n 3` the model writes 3 candidates in parallel and you watch the
-  first; if it fails the quality filters and another passes, the build switches to that one at the end.
+  first; if it fails to run and another does, the build switches to that one at the end.
   Set `"stream": false` in the config to wait and place the finished build in one go instead.
 - `agent` (in the model position) is the teacher in a review loop: it writes a program (blocks stream in
   as usual), the server renders the build from five views (four corners and top-down), shows the model the
@@ -148,7 +148,7 @@ the build server running:
   `/setblock` and `/fill`, with the modes keep, outline, hollow, and replace with a filter). There is no
   walls, line, cylinder, sphere, dome or roof helper; programs write those with loops (`dsl/spec.md`).
   The student is the base model reading that reference from its system prompt, so it fails much more often
-  than the teacher: of four small builds on Dec 6 2026, two passed the filters, one came back empty and one
+  than the teacher: of four small builds on Dec 6 2026, two came out as real builds, one came back empty and one
   had no program that ran (invalid block names and states, a syntax error).
 - `improve` (first word) sends the description to Claude (the `--teacher-model`, low effort) to be rewritten
   as a more detailed request: same subject, with concrete form, Minecraft materials and features, scaled to
@@ -205,7 +205,7 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 
 | Path | What |
 |---|---|
-| `mc/server.py` | HTTP build server: prompt formatting as in training, sampling, sandboxed execution, filters, retries |
+| `mc/server.py` | HTTP build server: prompt formatting as in training, sampling, sandboxed execution, retries |
 | `mc/modal_app.py` | Modal class serving the checkpoint with vLLM (H100, scales to zero after 120 s idle) |
 | `mc/mod/` | Fabric mod (Java 17, Minecraft 1.20.1, Fabric Loom 1.7, Gradle 8.10) |
 | `mc/mod/src/test/` | JUnit test: every blockstate string from the eval builds (1,253) parses into the exact state; rotation |

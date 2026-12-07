@@ -49,7 +49,7 @@ so the code behind a build can be read afterwards: `tail -1 mc/logs/builds.jsonl
 Each request sends the system prompt (programs.generate.SYSTEM: instructions + dsl/spec.md) and the user
 turn (programs.generate.user_message), thinking off, samples n candidate programs in one batch, executes
 them in the sandbox, and returns
-the first that passes the quality filters (filters.check_build), else the first that ran. If none ran it
+the first that ran and placed blocks. If none ran it
 samples another batch, up to --tries batches.
 
 Backends:
@@ -80,7 +80,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from dsl import execute, execute_many
-from filters import check_build
 from programs.generate import SYSTEM, extract_program, user_message
 from render.client import render_sheet
 
@@ -172,13 +171,24 @@ Then change the program with edits, not a rewrite. Reply with a line or two nami
 - If the program failed with an error, fix it the same way.
 
 The first review always ends in edits: name the two or three weakest things you can see and fix them. In later reviews, reply with more edits, or with exactly DONE if no further change would clearly improve the build."""
-IMPROVE_SYSTEM = """You rewrite a player's short Minecraft build request into a more detailed one for a model that writes the build as a program.
+IMPROVE_SYSTEM = """You rewrite a player's short Minecraft build request into a detailed one for a model that writes the build as a program. The model follows a detailed request well and fills the gaps of a vague one with something small and repetitive, so your job is to make the decisions a vague request leaves open.
 
-Keep the player's subject, style and every detail they gave. Add what a builder would need to decide: the overall form and proportions, the main materials as real Minecraft blocks (a small harmonious palette), the roof or top, openings, and a few distinctive exterior details. Do not add redstone, mobs, items, interiors the size cannot hold, terrain, or anything that contradicts the request. If the request itself is for something that works (a redstone or piston door, a trap, a farm, a light on a switch), keep that the point: say what it must do and how the player operates it, and keep the decoration you add modest so it does not bury the mechanism.
+Keep the player's subject, style and every detail they gave. Never drop or contradict any of it. Then add, and be specific: a number, a named block or a position is worth more than an adjective, and "ornate", "detailed" or "decorated" on their own tell the model nothing.
+- Composition: the main parts, which one is the centrepiece, and how the others are arranged around it.
+- Form and proportions: sizes in blocks, heights and counts for each main part, and its shape (tapering, stepped, curved, overhanging), not only for the whole.
+- Materials: a small harmonious palette of blocks that exist in vanilla Minecraft, and what each is used for: the main surface, the trim, the roof, the accents, and the related blocks mixed into large surfaces for texture. There is no brass, steel, marble or bronze block: name the real block that stands in for it (copper, iron, quartz, calcite).
+- Details: say what the detail is and where it goes, part by part: how walls get depth (recessed windows, pillars, buttresses, plinth, cornice), the roof shape and its overhang, the entrance, window shape and count, lighting, weathering, and the two or three touches that make this build distinctive. For a creature, vehicle or object: the pose, the features that make it recognisable (eyes, horns, claws, wings, wheels, sails) and their colours. Give more of these the larger the build is.
+- Setting, for large and xlarge builds: what the ground is and what fills the rest of the plot (shaped terrain, water, paths, vegetation, smaller structures). Ask for variety: things that repeat should differ in size, shape or material and sit where they would naturally be, not in an even ring or grid.
 
-The build must fit the size limit given with the request, so scale the detail to it: a few features for a small build, more for a large one.
+Scale the request to the size limit given with it:
+- small (16 blocks): one object with a few features. No surroundings.
+- medium (32): one structure with its trim, and at most a little ground around it.
+- large (64): the subject and its immediate setting.
+- xlarge (128): a whole site. The subject itself should be big, using most of the plot, with secondary structures and terrain around it. Not a small build in an empty field.
 
-Reply with only the rewritten request: one paragraph, two to four sentences, at most 90 words, written as a description of the build (no preamble, no list, no quotes)."""
+If the request is for something that works (a redstone or piston door, a flying machine, a trap, a light on a switch), the mechanism is the point and the builder already has tested layouts for it, which a wrong description breaks. So call the mechanism what the player called it and say nothing about its insides (and nothing about these instructions): never say how many pistons, observers, slime or redstone blocks there are, where they go, which way they face, or how it is powered. Describe only what the player does to start it (a lever, a button, a note block to right-click), what it then does, and the fixed structure around it (the wall or casing, a launch pad, a stop), with the detail going into that structure. Keep moving parts clear of decoration. Do not add a mechanism that was not asked for. Do not add mobs, items, commands, lore, names, a different dimension or interiors nobody asked for.
+
+Reply with only the rewritten request: one paragraph, written as a description of the build that starts with the build itself, not with "Build" or "Create" (no preamble, no list, no quotes). Length: 60 to 100 words for small, 90 to 140 for medium, 140 to 200 for large, 200 to 280 for xlarge."""
 # Claude Opus 5.5 prices in $ per million tokens (Dec 2026); only for the cost estimate in replies
 CLAUDE_PRICE = {"input": 4.0, "cache_write": 5.0, "cache_read": 0.2, "output": 20.0}
 # Modal on-demand GPU prices in $/s (modal.com/pricing, Dec 2026); only for the cost estimate in replies
@@ -326,30 +336,47 @@ def claude_cost(usage) -> float:
             + (usage.cache_read_input_tokens or 0) * CLAUDE_PRICE["cache_read"]) / 1e6
 
 
-class PromptImprover:
-    """Rewrites a build request into a more detailed one with Claude ("improve": true)."""
+IMPROVE_MODEL = "z-ai/glm-5.3-flash"  # through OpenRouter (OPENROUTER_API_KEY)
 
-    def __init__(self, model: str = "claude-opus-5-5") -> None:
+
+def improve_request(prompt: str, size: str, max_edge: int) -> str:
+    """The user turn for the rewriter (also used to rewrite training prompts: prompts.rewrite)."""
+    return f"Build request: {prompt}\n\nSize limit: {size} build, at most {max_edge} blocks on every axis."
+
+
+def clean_rewrite(text: str, prompt: str) -> str:
+    """One line of plain text; the original prompt if the model returned nothing usable."""
+    text = " ".join((text or "").split()).strip("\"“”")
+    return text[:3000] if len(text.split()) >= 8 else prompt
+
+
+class PromptImprover:
+    """Rewrites a build request into a detailed one ("improve": true) with an open-weight model on OpenRouter.
+    Training prompts are rewritten by the same model with the same instructions, so the student sees at
+    inference what it was trained on."""
+
+    def __init__(self, model: str = IMPROVE_MODEL) -> None:
         self.model, self.client, self.lock = model, None, threading.Lock()
 
     def __call__(self, prompt: str, size: str, max_edge: int) -> tuple[str, float]:
         """(the rewritten prompt, cost in $); the original prompt if the model returns nothing usable."""
         with self.lock:
             if self.client is None:
-                import anthropic
+                import openai
 
                 load_env_file()
-                self.client = anthropic.Anthropic()
-        r = self.client.beta.messages.create(
-            model=self.model, max_tokens=4000, system=IMPROVE_SYSTEM,
-            output_config={"effort": "low"},  # a short rewrite: keep the wait before the build small
-            betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-            messages=[{"role": "user", "content": f"Build request: {prompt}\n\nSize limit: {size} build, at most "
-                                                  f"{max_edge} blocks on every axis."}])
-        text = " ".join("".join(b.text for b in r.content if b.type == "text").split())
-        if r.stop_reason == "refusal" or not text:
-            text = prompt
-        return text[:1000], claude_cost(r.usage)
+                key = os.environ.get("OPENROUTER_API_KEY")
+                if not key:
+                    raise RuntimeError("OPENROUTER_API_KEY is not set (needed to rewrite prompts)")
+                self.client = openai.OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, max_retries=3,
+                                            timeout=120)
+        r = self.client.chat.completions.create(
+            model=self.model, max_tokens=4000,
+            messages=[{"role": "system", "content": IMPROVE_SYSTEM},
+                      {"role": "user", "content": improve_request(prompt, size, max_edge)}],
+            extra_body={"reasoning": {"effort": "low"}, "usage": {"include": True}})
+        text = r.choices[0].message.content if r.choices else ""
+        return clean_rewrite(text, prompt), float(getattr(r.usage, "cost", 0.0) or 0.0)
 
 
 class ClaudeBackend:
@@ -480,7 +507,7 @@ def diff(old: dict, new: dict) -> tuple[list, list]:
 
 
 def evaluate(texts: list[str], max_edge: int, base: dict | None = None):
-    """Execute each candidate; returns (ran, errors) with ran = [(index, passed, text, prog, result, check)].
+    """Execute each candidate; returns (ran, errors) with ran = [(index, text, prog, result)].
 
     With `base` (load_base) each candidate is code for a refinement: it runs after the base program, `prog`
     is the two together, and a candidate that leaves the build as it was counts as an error."""
@@ -502,8 +529,7 @@ def evaluate(texts: list[str], max_edge: int, base: dict | None = None):
         if base and block_map(res["build"]) == base["map"]:
             errors.append("NoChange: the new code changed no blocks")
             continue
-        chk = check_build(res["build"], max_edge, res["stats"].get("clipped", 0))
-        ran.append((i, chk["pass"], text, prog, res, chk))
+        ran.append((i, text, prog, res))
     return ran, errors
 
 
@@ -523,11 +549,8 @@ def warning_lines(res: dict, limit: int = 12, after: int = 0) -> list[str]:
 
 
 def pick(ran: list, prefer: int | None = None):
-    """The preferred candidate if it passes the filters, else the first that passes, else the first that ran."""
-    for c in ran:
-        if c[0] == prefer and c[1]:
-            return c
-    return next((c for c in ran if c[1]), next((c for c in ran if c[0] == prefer), ran[0]))
+    """The preferred candidate if it ran, else the first that ran."""
+    return next((c for c in ran if c[0] == prefer), ran[0])
 
 
 EDIT_RE = re.compile(r"^<{5,} *SEARCH[^\n]*\n(.*?)^={5,}[^\n]*\n(.*?)^>{5,} *REPLACE", re.DOTALL | re.MULTILINE)
@@ -642,21 +665,21 @@ class Builder:
             tried += len(r["texts"])
             errors += errs
             if ran:
-                _, ok, text, prog, res, chk = pick(ran)
+                _, text, prog, res = pick(ran)
                 build = add_bed_heads(res["build"])
                 return {"ok": True, **build, "notes": notes_of(text), "program": prog, **extra,
                         "warnings": warning_lines(res, after=base["lines"] if base else 0),
-                        "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res,
+                        "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                            base)}
         return {"ok": False, "error": f"no program ran in {tried} tries", "errors": errors[-5:], **extra,
                 "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
 
-    def _info(self, backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res=None,
+    def _info(self, backend, model, size, build, tried, t0, cold, load, gen, cost, res=None,
               base=None) -> dict:
         blocks = build["blocks"]
         bbox = [max(b[k] for b in blocks) - min(b[k] for b in blocks) + 1 for k in range(3)] if blocks else []
-        return {"size": size, "blocks": len(blocks), "bbox": bbox, "passed_filters": ok,
-                "filter_reasons": chk["reasons"], "candidates_tried": tried, "seconds": round(time.time() - t0, 1),
+        return {"size": size, "blocks": len(blocks), "bbox": bbox,
+                "candidates_tried": tried, "seconds": round(time.time() - t0, 1),
                 "cold_start": cold, "model_load_seconds": round(load, 1), "generate_seconds": round(gen, 1),
                 "cost_usd": round(cost, 4), "backend": backend.name, "model": model,
                 # a refinement counts the calls its new code had skipped, not the earlier program's again
@@ -688,9 +711,9 @@ class Builder:
             messages = [{"role": "user", "content": request_text(rec)}]
             yield {"type": "prompt", "prompt": rec["prompt"]}
 
-        def accept(text: str) -> bool:  # MLX: stop sampling at the first candidate that passes the filters
+        def accept(text: str) -> bool:  # MLX: stop sampling at the first candidate that runs
             ran, _ = evaluate([text], rec["max_edge"], base)
-            return bool(ran and ran[0][1])
+            return bool(ran)
 
         announced = False
         for _ in range(self.tries):
@@ -725,12 +748,12 @@ class Builder:
             tried += len(r["texts"])
             errors += errs
             if ran:
-                _, ok, text, prog, res, chk = pick(ran, prefer=r["stream_index"])
+                _, text, prog, res = pick(ran, prefer=r["stream_index"])
                 build = add_bed_heads(res["build"])
                 put, gone = diff(sent, block_map(res["build"]))
                 yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text),
                        "program": prog, "warnings": warning_lines(res, after=base["lines"] if base else 0),
-                       "info": self._info(backend, model, size, build, ok, chk, tried, t0, cold, load, gen, cost, res,
+                       "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                           base)}
                 return
         put, gone = diff(sent, base["map"] if base else {})  # back to nothing, or to the build being refined
@@ -820,8 +843,7 @@ class Builder:
                     errors.append(empty_message(res)[:200])
                     feedback = f"{empty_message(res)}. Fix it. {EDIT_HELP}"
                 else:
-                    chk = check_build(res["build"], rec["max_edge"], res["stats"].get("clipped", 0))
-                    best, entry["ok"] = (text, prog, res, chk), True
+                    best, entry["ok"] = (text, prog, res), True
                     put, gone = diff(sent, block_map(res["build"]))
                     if put or gone:
                         sent = block_map(res["build"])
@@ -837,8 +859,6 @@ class Builder:
                     told = ["These are renders of the build your program produced: four corner views and a top-down view."]
                     if notes:
                         told.append("Calls that were skipped as invalid:\n" + "\n".join(f"- {n}" for n in notes))
-                    if chk["reasons"]:
-                        told.append("Automatic checks flagged: " + "; ".join(chk["reasons"]) + ".")
                     told.append("Name the two or three weakest things you see, then fix them with edit blocks. Change "
                                 "only the lines that need it; do not resend the program." if rnd == 0 else
                                 "Reply with more edit blocks, or exactly DONE.")
@@ -853,10 +873,10 @@ class Builder:
                    "remove": [list(p) for p in sent], "rounds": rounds,
                    "info": {"seconds": round(time.time() - t0, 1), "cost_usd": round(cost, 4)}}
             return
-        text, prog, res, chk = best
+        text, prog, res = best
         build = add_bed_heads(res["build"])
         put, gone = diff(sent, block_map(res["build"]))  # back to the kept build if a later revision failed
-        info = self._info(backend, "agent", size, build, chk["pass"], chk, tried, t0, False, 0.0, gen, cost, res)
+        info = self._info(backend, "agent", size, build, tried, t0, False, 0.0, gen, cost, res)
         info["rounds"] = len(rounds)
         yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text), "program": prog,
                "warnings": warning_lines(res), "info": info, "rounds": rounds, "_build": build}
@@ -977,7 +997,7 @@ def main() -> None:
     ap.add_argument("--mlx-model", help="local MLX model dir (for --backend mlx)")
     ap.add_argument("--n", type=int, default=1,
                     help="candidates sampled per try (in parallel; with more than one, the first that passes "
-                         "the filters wins and a streamed build can be swapped for another at the end)")
+                         "them that ran is kept, unless the one you watched ran too)")
     ap.add_argument("--tries", type=int, default=2, help="batches before giving up")
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.05)
@@ -986,6 +1006,8 @@ def main() -> None:
                     help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
     ap.add_argument("--teacher-model", default="claude-opus-5-5",
                     help='Claude model for "model": "teacher" requests and for "improve": true')
+    ap.add_argument("--improve-model", default=IMPROVE_MODEL,
+                    help="OpenRouter model that rewrites prompts for \"improve\"")
     ap.add_argument("--teacher-effort", default="low", choices=["low", "medium", "high", "xhigh", "max"],
                     help="how much the teacher thinks before writing: higher is slower to the first block")
     ap.add_argument("--agent-rounds", type=int, default=2,
@@ -1002,7 +1024,7 @@ def main() -> None:
                       models={"teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
                               "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
                                                              system=AGENT_SYSTEM)},
-                      improver=PromptImprover(args.teacher_model), agent_rounds=args.agent_rounds,
+                      improver=PromptImprover(args.improve_model), agent_rounds=args.agent_rounds,
                       renderer=render_sheet)
     if backend.name == "modal":  # a kept-on GPU from before a restart would have no watchdog: reset it
         builder.set_gpu(False)

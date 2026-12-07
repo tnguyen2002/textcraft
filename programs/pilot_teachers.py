@@ -1,6 +1,6 @@
 """Pilot: run the same prompts through several candidate teachers, one shot each, and compare.
 
-For every (teacher, prompt): one reply, no repair round; the program is executed, checked by the filters and
+For every (teacher, prompt): one reply, no repair round; the program is executed and
 rendered. Writes results.jsonl (one row per teacher and prompt, with the program), the renders, and an
 index.html that shows each prompt's builds side by side.
 
@@ -27,7 +27,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dsl import execute
-from filters import check_build
 from mc.server import SIZES, ClaudeBackend, add_bed_heads, grid_of, load_env_file, request_text, time_limit_of
 from programs.generate import OpenRouterBackend, extract_program
 from render.client import render_sheet
@@ -140,8 +139,7 @@ def run_one(name: str, call, rec: dict, out: Path) -> dict:
         if not res["build"]["blocks"]:
             row["error"] = "Empty: the program placed no blocks"
             return row
-        chk = check_build(res["build"], rec["max_edge"], res["stats"].get("clipped", 0))
-        row.update(ok=True, passed=chk["pass"], reasons=chk["reasons"], blocks=len(res["build"]["blocks"]),
+        row.update(ok=True, passed=True, reasons=[], blocks=len(res["build"]["blocks"]),
                    lines=len(prog.splitlines()))
         try:
             render_sheet(add_bed_heads(res["build"]), out / "renders" / name / f"{rec['id']}.png")

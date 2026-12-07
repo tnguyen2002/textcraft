@@ -225,8 +225,8 @@ async function waitForMeshes (wr) {
 }
 
 class Renderer {
-  constructor () {
-    this.canvas = createCanvas(VIEW, VIEW)
+  constructor (size = VIEW) {
+    this.canvas = createCanvas(size, size)
     try {
       this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true })
     } catch (e) {
@@ -247,7 +247,9 @@ class Renderer {
     for (const w of this.viewer.world.workers) w.terminate()
   }
 
-  async render (build, warn) {
+  // Mesh a build and keep it loaded for shoot(). Returns its frame: centre `c` (world coordinates), the camera
+  // distance `dist` at which the whole build fits the default field of view, and its bounds in build coordinates.
+  async load (build, warn) {
     const v = this.viewer
     // setVersion drops the previous build's meshes from the scene but frees neither their buffers nor the
     // WorldView (and through it the whole previous world) still listening on the emitter
@@ -272,22 +274,35 @@ class Renderer {
     const dist = (radius / Math.sin((FOV / 2) * Math.PI / 180)) * 1.02
     v.camera.far = Math.max(1000, dist + radius + 64) // never clip the far side of the build
     v.camera.updateProjectionMatrix()
+    this.frame = { c, dist, radius, min, max }
+    return this.frame
+  }
 
+  // One picture of the loaded build: camera at `position` looking at `target` (world coordinates), as PNG bytes.
+  shoot ({ position, target, up = [0, 1, 0], fov = FOV }) {
+    const cam = this.viewer.camera
+    cam.fov = fov
+    cam.updateProjectionMatrix()
+    cam.up.set(up[0], up[1], up[2])
+    cam.position.set(position[0], position[1], position[2])
+    cam.lookAt(target[0], target[1], target[2])
+    this.renderer.render(this.viewer.scene, cam)
+    return this.canvas.toBuffer('image/png')
+  }
+
+  async render (build, warn) {
+    const { c, dist } = await this.load(build, warn)
     const views = []
     for (const view of VIEWS) {
       const yaw = view.yaw * Math.PI / 180
       const pitch = view.pitch * Math.PI / 180
-      const cam = v.camera
-      cam.up.set(0, 1, 0)
-      if (view.name === 'top') cam.up.set(0, 0, -1)
-      cam.position.set(
+      const position = [
         c[0] + dist * Math.cos(pitch) * Math.cos(yaw),
         c[1] + dist * Math.sin(pitch),
         c[2] + dist * Math.cos(pitch) * Math.sin(yaw)
-      )
-      cam.lookAt(c[0], c[1], c[2])
-      this.renderer.render(v.scene, cam)
-      views.push({ name: view.name, png: this.canvas.toBuffer('image/png') })
+      ]
+      const up = view.name === 'top' ? [0, 0, -1] : [0, 1, 0]
+      views.push({ name: view.name, png: this.shoot({ position, target: c, up }) })
     }
     return views
   }
@@ -382,5 +397,9 @@ async function main () {
   process.exit(failed.length ? 2 : 0)
 }
 
+module.exports = { Renderer, GROUND_Y, FOV, VIEW }
+
 // the last line says why, for render/client.py
-main().catch(e => { console.error(e); console.error(`FATAL ${String(e && e.message).split('\n')[0]}`); process.exit(1) })
+if (require.main === module) {
+  main().catch(e => { console.error(e); console.error(`FATAL ${String(e && e.message).split('\n')[0]}`); process.exit(1) })
+}

@@ -281,6 +281,8 @@ Position bias was ~50% for all finalists. Full resolution matters: at 1024px jud
 
 ## 7. Hard programmatic filters (cheap, catch reward hacking)
 
+**Removed (Dec 6, 2026).** On the v2 prompt set (scenes, terrain, floating islands, underwater builds) every build these checks flagged that was looked at was fine: the "floating" parts were clouds or islands the prompt asked for and the "blobs" were water. The `filters/` package is deleted; a build now only has to run and place blocks, and looks are left to the judge. The original design follows for the record.
+
 Apply before the judge. A sample failing these automatically loses its pair (or the pair is dropped if both fail):
 - Program executes within the time limit.
 - Block count within bounds for the prompt's size tag. Not empty, not a solid filled cube.

@@ -28,3 +28,14 @@ mc/logs/
 
 # pilot renders (kept locally; recreate with programs/pilot_teachers.py)
 data/pilot/*/renders/
+
+# distillation runs (too large for git; builds are re-creatable by executing the programs)
+data/programs/opus_low_*.jsonl
+data/programs/opus_low_*_tokens.json
+data/programs/*_builds/
+data/sft/*/train.jsonl
+data/sft/*/val.jsonl
+
+# browser automation scratch
+.playwright-mcp/
+data/prompts/v2/train_rewritten_only.jsonl

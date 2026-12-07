@@ -106,7 +106,8 @@ def check_ast(source: str) -> ast.Module:
 
 _SAFE_BUILTINS = {
     n: getattr(__builtins__, n) if not isinstance(__builtins__, dict) else __builtins__[n]
-    for n in ("abs all any bool dict divmod enumerate filter float int isinstance len list map max min "
+    for n in ("abs all any bool callable dict divmod enumerate filter float hasattr hash int isinstance len list "
+              "map max min "
               "pow range reversed round set sorted str sum tuple zip ValueError").split()
 }
 _MATH = SimpleNamespace(**{n: getattr(math, n) for n in (
