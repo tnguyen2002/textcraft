@@ -34,8 +34,8 @@ from collections import Counter
 from pathlib import Path
 
 from dsl import execute_many
-from programs.generate import extract_program, stratified_sample
 from mc.server import grid_of, request_text, time_limit_of
+from programs.generate import extract_program, stratified_sample
 from render.client import render_builds
 
 
@@ -144,7 +144,7 @@ def cmd_pairs(args) -> None:
     verdicts: dict[str, list[str | None]] = {}
 
     async def judge_all() -> None:
-        judge = OpenRouterJudge(args.judge, 2000, args.effort)
+        judge = OpenRouterJudge(args.judge, 2000, args.effort, system=Path(args.judge_prompt).read_text())
         sem = asyncio.Semaphore(args.concurrency)
         byid = {r["id"]: r for r in rows}
 
@@ -192,7 +192,8 @@ def cmd_pairs(args) -> None:
                 judged.append((r, c, x))
                 kinds["judged"] += 1
                 continue
-            kinds["judge_inconsistent" if len(vv) == 2 else "not_judged"] += 1
+            kinds["judge_neither" if vv and all(v == "neither" for v in vv)  # both builds miss the request: dropped
+                  else "judge_inconsistent" if len(vv) == 2 else "not_judged"] += 1
         elif len(v) >= 2:
             kinds["scores_tied"] += 1
         if v and bad and r["id"] not in picks:
@@ -236,6 +237,9 @@ def main() -> None:
     q = sub.add_parser("pairs")
     q.add_argument("round")
     q.add_argument("--judge", default="z-ai/glm-5.3-flash")
+    q.add_argument("--judge-prompt", default="judge/prompts/dpo_judge.txt",
+                   help="the pairwise judge's system prompt: the DPO judge, tuned on hand picks; it answers \"neither\" "
+                        "when both builds miss the request, which drops the pair (judge/run.py's SYSTEM is untouched)")
     q.add_argument("--effort", default="low")
     q.add_argument("--concurrency", type=int, default=24)
     q.add_argument("--workers", type=int, default=6)
