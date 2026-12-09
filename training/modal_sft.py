@@ -44,6 +44,9 @@ image = (
         "HF_HOME": "/vol/hf",
         "HF_DATASETS_CACHE": "/vol/hf/datasets",
         "TMPDIR": "/vol/tmp",
+        # Halo's scratch: unset, it takes the largest mount it finds, which on Modal can be the read-only
+        # /__modal/.debug_shell, and staging its config there fails
+        "HALO_SCRATCH": "/vol",
         "HALO_DATA_ROOT": "/vol",
         "HALO_IN_CONTAINER": "1",
     })
