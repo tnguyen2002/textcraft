@@ -14,7 +14,7 @@ ministral3 recipe, as in training/modal_sft.py.
 Usage:
     modal run training/modal_dpo.py --round r1 --out dpo_r1
     modal run training/modal_dpo.py --round r1 --out dpo_r1 --max-steps 3   # smoke (saves nothing)
-    modal run training/modal_dpo.py --round online1/online1_r02 --base checkpoints/online1_r01 --out online1_r02
+    modal run training/modal_dpo.py --round online1/online1_i02 --base checkpoints/online1_i01 --out online1_i02
 """
 
 from __future__ import annotations

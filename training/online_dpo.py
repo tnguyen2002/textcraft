@@ -5,17 +5,18 @@ A run lives in data/dpo/<name>/. `prepare` splits a prompt file into iterations 
 
   1. sample 2 candidates per prompt from the current checkpoint (training/modal_sample.py on Modal; iteration 1 uses
      --start, iteration k uses checkpoints/<name>_i(k-1))
-  2. execute, render and judge them into pairs (training/dpo_round.py pairs, with the DPO judge)
+  2. execute them and grade the ones that run into pairs (training/dpo_round.py pairs, with the GRPO grader,
+     judge/grade.py)
   3. one DPO epoch from the current checkpoint, which is also the reference (training/modal_dpo.py) ->
      checkpoints/<name>_iNN on the `textcraft` volume
 
 Every step leaves a file behind (samples.jsonl, dpo.jsonl, trained.json), so `run` can be stopped and started
 again and picks up where it left off. `status` prints each iteration's numbers: the policy's valid rate and how many of
-its pairs the judge kept or called "neither" (both builds miss the request) give a progress curve across iterations for
+its prompts gave a pair (best vs worst grade at least --min-gap apart) give a progress curve across iterations for
 free. Past multi-round DPO here regressed in some rounds, so every iteration's checkpoint is kept: compare them before
 picking one.
 
-Needs OPENROUTER_API_KEY (the judge) and the renderer; Modal runs under MODAL_PROFILE (default textcraft2).
+Needs OPENROUTER_API_KEY (the grader) and the renderer; Modal runs under MODAL_PROFILE (default textcraft2).
 
 Usage:
     uv run python -m training.online_dpo prepare online1 --source data/dpo/base_v2/prompts.jsonl --chunk 1000
@@ -72,7 +73,7 @@ def sh(cmd: list[str], log: Path) -> None:
 def cmd_run(args) -> None:
     os.environ.setdefault("MODAL_PROFILE", "textcraft2")
     if not os.environ.get("OPENROUTER_API_KEY"):
-        raise SystemExit("OPENROUTER_API_KEY is not set (the judge needs it)")
+        raise SystemExit("OPENROUTER_API_KEY is not set (the grader needs it)")
     run = ROOT / args.name
     cfg = json.loads((run / "run.json").read_text())
     modal = ["uv", "run", "modal", "run"]
@@ -113,16 +114,16 @@ def cmd_run(args) -> None:
 
 
 def cmd_status(args) -> None:
-    print(f"{'iteration':<16}{'prompts':>8}{'valid':>8}{'pairs':>7}{'kept':>6}{'neither':>9}{'unsure':>8}"
-          f"{'judge $':>9}{'min':>7}  checkpoint")
+    print(f"{'iteration':<16}{'prompts':>8}{'valid':>8}{'pairs':>7}{'graded':>8}{'close':>7}"
+          f"{'grade $':>9}{'min':>7}  checkpoint")
     for d in iterations(args.name):
         prompts = sum(1 for _ in (d / "prompts.jsonl").open())
         st = json.loads((d / "stats.json").read_text()) if (d / "stats.json").exists() else {}
         tr = json.loads((d / "trained.json").read_text()) if (d / "trained.json").exists() else {}
         p = st.get("pairs", {})
-        cost = st.get("score_cost", 0) + st.get("judge_cost", 0)
+        cost = st.get("grade_cost", 0)
         print(f"{d.name:<16}{prompts:>8}{st.get('valid_rate', float('nan')):>8.2f}{st.get('written', '-'):>7}"
-              f"{p.get('judged', '-'):>6}{p.get('judge_neither', '-'):>9}{p.get('judge_inconsistent', '-'):>8}"
+              f"{p.get('graded', '-'):>8}{p.get('grades_close', '-'):>7}"
               f"{cost:>9.2f}{tr.get('minutes', '-'):>7}  {tr.get('checkpoint', '')}")
 
 
