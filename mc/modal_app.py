@@ -1,6 +1,6 @@
 """Serve the students on Modal for the in-game /build command: the base Qwen3.5-4B and the distilled ones.
 
-Builder(model="checkpoints/sft_v3_ministral8b") is the Ministral 3 8B student, the build server's default: its
+Builder(model="checkpoints/xl_r2_pos") is the Ministral 3 8B student (xlarge SFT, then two GRPO rounds), the build server's default: its
 plan is plain text before the code, so thinking stays off, and the caller sends its one-line system message.
 
 Builder() is the base model, which writes programs for the two-function API (dsl/spec.md) from the system prompt

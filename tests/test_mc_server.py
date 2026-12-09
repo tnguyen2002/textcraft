@@ -444,3 +444,41 @@ def test_animate_stream_final_carries_frames_and_plain_builds_do_not():
     plain = FakeAnimate([GOOD])
     out = Builder(plain, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10).build("a hut", "large")
     assert "animation" not in out and "frame(" not in plain.seen
+
+
+PEOPLED = """A guard.
+```python
+safeFill(0, 0, 0, 4, 0, 4, "stone_bricks")
+summon(2, 1, 2, "armor_stand", {"facing": "north", "armor": {"head": "iron_helmet"}, "pose": {"right_arm": [-90, 0, 0]}})
+summon(1, 1, 1, "dragon")
+```"""
+
+
+def test_teacher_gets_the_entity_reference_and_the_reply_carries_entities():
+    teacher, student = FakeAnimate([PEOPLED]), FakeAnimate([PEOPLED])
+    b = Builder(student, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10, models={"teacher": lambda: teacher})
+    out = b.build("a gate", "small", model="teacher")
+    assert "summon(x, y, z, entityType" in teacher.seen
+    assert out["ok"] and out["info"]["entities"] == 1 and out["info"]["warnings"] == 1  # the dragon is skipped
+    (e,) = out["entities"]
+    assert e["type"] == "armor_stand" and e["pos"] == [2.0, 1.0, 2.0] and e["yaw"] == 180.0
+    assert "iron_helmet" in e["nbt"] and "RightArm:[-90f,0f,0f]" in e["nbt"]
+    final = list(b.build_stream("a gate", "small", model="teacher"))[-1]
+    assert final["type"] == "final" and len(final["entities"]) == 1
+    b.build("a gate", "small")
+    assert "summon(" not in student.seen  # the students are not told about it
+
+
+def test_a_teacher_rewrite_may_add_people_and_a_student_rewrite_may_not():
+    seen = []
+
+    def improver(prompt, size, max_edge, entities=False):
+        seen.append(entities)
+        return prompt + " with a guard", 0.0
+
+    teacher = FakeAnimate([PEOPLED])
+    b = Builder(FakeAnimate([PEOPLED]), n=1, tries=1, temp=1, min_p=0.05, max_tokens=10, improver=improver,
+                models={"teacher": lambda: teacher})
+    b.build("a gate", "small", model="teacher", improve=True)
+    b.build("a gate", "small", improve=True)
+    assert seen == [True, False] and "with a guard" in teacher.seen

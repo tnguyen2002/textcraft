@@ -35,10 +35,18 @@ POST /build {"prompt": "a small stone watchtower", "size": "large|xlarge" (defau
      "animate": true asks for an animated build: the model gets dsl/spec_animation.md and draws the moving
      part as frames with frame(); the reply (or the final event) then carries "animation": {"ticks": [...],
      "frames": [[[x, y, z, "blockstate"], ...], ...]}, every animated position's block in each frame, which
-     the mod plays in a loop with a command block. Ignored with "refine"; "agent" is served by the teacher.
+     the mod plays in a loop with a command block.
+     "references": true (the teacher only; the mod's /build teacher refs ...) shows the model up to three
+     reference pictures found by web image search (mc/references.py: three queries written from the request, one
+     picture each; Tavily, TAVILY_API_KEY; --no-references turns it off for every request), listed in the reply
+     as "references": [{"query", "url"}]. The builds of one batch share one search.
+     "model": "teacher" also gets dsl/spec_entities.md and may place armor stands, villagers and animals with
+     summon(); the reply (or the final event) then carries "entities": [{"type", "pos": [x, y, z] in grid cells
+     (centre of the cell, feet at y), "yaw", "nbt": SNBT as for /summon}, ...], which the mod spawns. Ignored with "refine"; "agent" is served by the teacher.
 POST /build/stream (same body) -> newline-delimited JSON events, sent while the model writes the program:
   {"type": "start", "size": ..., "max_edge": ..., "grid": 64 or 128, "backend": ...}
   {"type": "prompt", "prompt": ...}   only with "improve": true: the rewritten prompt the build is made from
+  {"type": "references", "items": [{"query", "url"}, ...]}   the teacher only: the web pictures it is shown
   {"type": "note", "text": ...}       agent only: what the review loop is doing now, for the player
   {"type": "ready", "seconds": ...}   only after a wait (cold start): the model has started writing
   {"type": "blocks", "set": [[x, y, z, "blockstate"], ...], "remove": [[x, y, z], ...], "tokens": n}
@@ -120,17 +128,21 @@ def time_limit_of(grid: int) -> float:
 
 
 ANIMATION_SPEC = (Path(__file__).resolve().parent.parent / "dsl" / "spec_animation.md").read_text()
+ENTITY_SPEC = (Path(__file__).resolve().parent.parent / "dsl" / "spec_entities.md").read_text()
 
 
 def request_text(rec: dict) -> str:
     """The user turn: programs.generate.user_message, plus the grid's size when it is not the usual 64, plus
-    the animation reference (dsl/spec_animation.md) when rec["animate"] (kept out of the cached system prompt)."""
+    the animation reference (dsl/spec_animation.md) when rec["animate"] and the entity reference
+    (dsl/spec_entities.md, summon()) when rec["entities"] (both kept out of the cached system prompt)."""
     grid = grid_of(rec["max_edge"])
     text = user_message(rec)
     if grid != 64:
         text += (f"\n\nFor this request the grid is {grid}×{grid}×{grid}, not 64: SIZE = {grid}, "
                  f"coordinates run from 0 to {grid - 1} on every axis, the footprint should be centred near "
                  f"x = {grid // 2}, z = {grid // 2}, and the program may take up to {time_limit_of(grid):.0f} seconds.")
+    if rec.get("entities"):
+        text += f"\n\n{ENTITY_SPEC}"
     if rec.get("animate"):
         text += f"\n\n{ANIMATION_SPEC}\nMake this build animated: decide what in it should move, and draw that motion with frame()."
     return text
@@ -216,7 +228,7 @@ Scale the request to the size limit given with it:
 
 If the request is for something that works (a redstone or piston door, a flying machine, a trap, a light on a switch), the mechanism is the point and the builder already has tested layouts for it, which a wrong description breaks. So call the mechanism what the player called it and say nothing about its insides (and nothing about these instructions): never say how many pistons, observers, slime or redstone blocks there are, where they go, which way they face, or how it is powered. Describe only what the player does to start it (a lever, a button, a note block to right-click), what it then does, and the fixed structure around it (the wall or casing, a launch pad, a stop), with the detail going into that structure. Keep moving parts clear of decoration. Do not add a mechanism that was not asked for. Do not add mobs, items, commands, lore, names, a different dimension or interiors nobody asked for.
 
-Reply with only the rewritten request: one paragraph, written as a description of the build that starts with the build itself, not with "Build" or "Create" (no preamble, no list, no quotes). Length: 60 to 100 words for small, 90 to 140 for medium, 140 to 200 for large, 200 to 280 for xlarge."""
+Reply with only the rewritten request: one paragraph, written as a description of the build that starts with the build itself, not with "Build" or "Create" (no preamble, no list, no quotes). Length: 50 to 80 words for small, 60 to 100 for medium, 80 to 130 for large, 100 to 140 for xlarge. The upper number is a hard limit: count your words, and if the request runs over, cut the least important details until it fits. A request that is already long gets its gaps filled within the limit, not a longer rewrite."""
 # Claude Opus 5.5 prices in $ per million tokens (Dec 2026); only for the cost estimate in replies
 CLAUDE_PRICE = {"input": 4.0, "cache_write": 5.0, "cache_read": 0.2, "output": 20.0}
 # Modal on-demand GPU prices in $/s (modal.com/pricing, Dec 2026); only for the cost estimate in replies
@@ -357,7 +369,7 @@ def log_build(prompt: str, size: str, model: str, out: dict, improved: str | Non
            "refine_of": refine["prompt"] if refine else None,
            "size": size, "model": model, "ok": out.get("ok"), "error": out.get("error"), "errors": out.get("errors"),
            "notes": out.get("notes"), "program": out.get("program"), "warnings": out.get("warnings"),
-           "rounds": out.get("rounds"), "info": out.get("info")}
+           "rounds": out.get("rounds"), "info": out.get("info"), "references": out.get("references")}
     try:
         with LOG_LOCK:
             BUILD_LOG.parent.mkdir(exist_ok=True)
@@ -397,6 +409,20 @@ def clean_rewrite(text: str, prompt: str) -> str:
     return text[:3000] if len(text.split()) >= 8 else prompt
 
 
+# Word limits of a rewrite by size, as in IMPROVE_SYSTEM. The rewriter does not count well, so a rewrite more
+# than REWRITE_SLACK over its limit is asked for again (PromptImprover).
+REWRITE_WORDS = {"small": 80, "medium": 100, "large": 130, "xlarge": 140}
+REWRITE_SLACK = 1.15
+
+
+# The rewriter's instructions when the build goes to a model that can place entities with summon() (the teacher):
+# the same, with the ban on mobs lifted and a paragraph on people and animals.
+IMPROVE_SYSTEM_ENTITIES = IMPROVE_SYSTEM.replace("Do not add mobs, items,", "Do not add monsters, items,") + """
+
+The builder for this request can also place people and animals in the build, beside the blocks: posed figures (armor stands) dressed in armor or in coloured leather clothes and holding items, villagers of any profession, and farm, pet and wild animals. No monsters. Where the request has people or animals in it, or a few would bring the scene to life (a guard at a gate, a smith at an anvil, a shopkeeper behind a stall, sheep in a pen), put them in the request: who or what each one is, where it stands, what it wears and holds, and what it is doing. A handful placed on purpose, not a crowd, and none where they would not belong (a bare mountain, a machine). The build itself is still made of blocks, and a statue asked for as a statue stays blocks. This counts toward the word limit, so give the figures a sentence or two and shorten other details to fit."""
+assert IMPROVE_SYSTEM_ENTITIES.count("Do not add monsters, items,") == 1
+
+
 class PromptImprover:
     """Rewrites a build request into a detailed one ("improve": true) with an open-weight model on OpenRouter.
     Training prompts are rewritten by the same model with the same instructions, so the student sees at
@@ -405,8 +431,10 @@ class PromptImprover:
     def __init__(self, model: str = IMPROVE_MODEL) -> None:
         self.model, self.client, self.lock = model, None, threading.Lock()
 
-    def __call__(self, prompt: str, size: str, max_edge: int) -> tuple[str, float]:
-        """(the rewritten prompt, cost in $); the original prompt if the model returns nothing usable."""
+    def __call__(self, prompt: str, size: str, max_edge: int, entities: bool = False) -> tuple[str, float]:
+        """(the rewritten prompt, cost in $); the original prompt if the model returns nothing usable. A rewrite
+        well over its size's word limit is asked for again, up to three times; then the shortest is used.
+        `entities`: the builder can place people and animals, so the rewrite may describe them."""
         with self.lock:
             if self.client is None:
                 import openai
@@ -417,13 +445,21 @@ class PromptImprover:
                     raise RuntimeError("OPENROUTER_API_KEY is not set (needed to rewrite prompts)")
                 self.client = openai.OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, max_retries=3,
                                             timeout=120)
-        r = self.client.chat.completions.create(
-            model=self.model, max_tokens=4000,
-            messages=[{"role": "system", "content": IMPROVE_SYSTEM},
-                      {"role": "user", "content": improve_request(prompt, size, max_edge)}],
-            extra_body={"reasoning": {"effort": "low"}, "usage": {"include": True}})
-        text = r.choices[0].message.content if r.choices else ""
-        return clean_rewrite(text, prompt), float(getattr(r.usage, "cost", 0.0) or 0.0)
+        limit = REWRITE_WORDS.get(size, 140) * REWRITE_SLACK
+        best, cost = None, 0.0
+        for _ in range(3):
+            r = self.client.chat.completions.create(
+                model=self.model, max_tokens=4000,
+                messages=[{"role": "system", "content": IMPROVE_SYSTEM_ENTITIES if entities else IMPROVE_SYSTEM},
+                          {"role": "user", "content": improve_request(prompt, size, max_edge)}],
+                extra_body={"reasoning": {"effort": "low"}, "usage": {"include": True}})
+            cost += float(getattr(r.usage, "cost", 0.0) or 0.0)
+            text = clean_rewrite(r.choices[0].message.content if r.choices else "", prompt)
+            if text != prompt and (best is None or len(text.split()) < len(best.split())):
+                best = text
+            if best is not None and len(best.split()) <= limit:
+                break
+        return best or prompt, cost
 
 
 class ClaudeBackend:
@@ -636,9 +672,13 @@ def apply_edits(program: str, edits: list[tuple[str, str]]) -> tuple[str | None,
 class Builder:
     def __init__(self, backend, n: int, tries: int, temp: float, min_p: float, max_tokens: int,
                  gpu_max_idle: float = 30 * 60, models: dict | None = None, improver=None,
-                 agent_rounds: int = 2, renderer=None) -> None:
+                 agent_rounds: int = 2, renderer=None, references: bool = False, reference_wait: float = 20) -> None:
         """`models` maps a model name other than "default" to a zero-argument function that makes its backend
-        (called on first use). `improver(prompt, size, max_edge) -> (prompt, cost)` serves "improve": true."""
+        (called on first use). `improver(prompt, size, max_edge) -> (prompt, cost)` serves "improve": true.
+        `references`: the teacher is shown up to three pictures found by web image search (mc/references.py);
+        a search still running after `reference_wait` seconds is dropped and the build goes on without them."""
+        self.references, self.reference_wait = references, reference_wait
+        self.refs, self.refs_lock = {}, threading.Lock()  # pictures by request text, shared by a batch's builds
         self.backend, self.n, self.tries = backend, n, tries
         self.make, self.made, self.models_lock = models or {}, {}, threading.Lock()
         self.improver = improver
@@ -677,25 +717,64 @@ class Builder:
                 self.made[model] = self.make[model]()
             return self.made[model]
 
-    def improve(self, prompt: str, size: str, share: str | None = None) -> tuple[str, float]:
+    def improve(self, prompt: str, size: str, share: str | None = None, entities: bool = False) -> tuple[str, float]:
         """The rewritten prompt and what the rewrite cost. Requests with the same `share` key (the builds of
-        one batch) get one rewrite: the first makes it, the others wait for it and pay nothing."""
+        one batch) get one rewrite: the first makes it, the others wait for it and pay nothing.
+        `entities`: the build goes to a model that can place people and animals (see IMPROVE_SYSTEM_ENTITIES)."""
         if self.improver is None:
             raise RuntimeError("this server has no prompt improver")
+        more = {"entities": True} if entities else {}
         if not share:
-            return self.improver(prompt.strip(), size, SIZES[size])
+            return self.improver(prompt.strip(), size, SIZES[size], **more)
         with self.shared_lock:
-            slot = self.shared.setdefault((share, prompt.strip(), size), {"lock": threading.Lock()})
+            slot = self.shared.setdefault((share, prompt.strip(), size, entities), {"lock": threading.Lock()})
             while len(self.shared) > 200:  # oldest first
                 self.shared.pop(next(iter(self.shared)))
         with slot["lock"]:
             if "prompt" in slot:
                 return slot["prompt"], 0.0
-            slot["prompt"], cost = self.improver(prompt.strip(), size, SIZES[size])
+            slot["prompt"], cost = self.improver(prompt.strip(), size, SIZES[size], **more)
             return slot["prompt"], cost
 
+    def reference_content(self, rec: dict, model: str, want: bool = True):
+        """The teacher's user turn with web reference pictures in front of the request -> (content, [{"query",
+        "url"}], cost in $), or None when pictures are off, the model is not the teacher, or none were found.
+        The search runs on the request as the model will get it (the rewritten one after "improve")."""
+        if not want or not self.references or model != "teacher" or not os.environ.get("TAVILY_API_KEY"):
+            return None
+        from mc import references
+
+        with self.refs_lock:
+            if len(self.refs) > 32:
+                self.refs.clear()
+            slot = self.refs.setdefault(rec["prompt"], {"lock": threading.Lock()})
+        with slot["lock"]:  # the builds of one batch share one search
+            if "refs" not in slot:
+                box: dict = {}
+
+                def work() -> None:
+                    try:
+                        box["out"] = references.find(rec["prompt"])
+                    except Exception:  # noqa: BLE001 - the pictures are a help, never a reason to fail the build
+                        traceback.print_exc()
+
+                t = threading.Thread(target=work, daemon=True)
+                t.start()
+                t.join(self.reference_wait)
+                slot["refs"], _, slot["cost"] = box.get("out") or ([], [], 0.0)
+                cost = slot["cost"]
+            else:
+                cost = 0.0
+        if not slot["refs"]:
+            return None
+        from mc import references as R
+
+        return (R.blocks(slot["refs"], request_text(rec)),
+                [{"query": x["query"], "url": x["url"]} for x in slot["refs"]], cost)
+
     def build(self, prompt: str, size: str, model: str = "default", improve: bool = False,
-              refine: dict | None = None, animate: bool = False, share: str | None = None) -> dict:
+              refine: dict | None = None, animate: bool = False, share: str | None = None,
+              references: bool = False) -> dict:
         if refine:  # one pass on top of the earlier program: no prompt rewrite, no review loop
             model, improve = "teacher" if model == "agent" else model, False
         animate = animate and not refine
@@ -710,16 +789,20 @@ class Builder:
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else DEFAULT_SIZE
-        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate,
+               "entities": model == "teacher"}  # only the teacher is told about summon()
         base = load_base(refine, rec["prompt"], grid_of(rec["max_edge"])) if refine else None
         messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
         t0, cost, cold, tried, errors = time.time(), 0.0, False, 0, []
         gen = load = 0.0
         extra = {}
         if improve:
-            rec["prompt"], cost = self.improve(prompt, size, share)
+            rec["prompt"], cost = self.improve(prompt, size, share, rec["entities"])
             messages = [{"role": "user", "content": request_text(rec)}]
             extra = {"improved_prompt": rec["prompt"]}
+        found = None if base else self.reference_content(rec, model, references)
+        if found:
+            messages, extra, cost = [{"role": "user", "content": found[0]}], {**extra, "references": found[1]}, cost + found[2]
         for _ in range(self.tries):
             r = backend.generate(messages, n, self.temp, self.min_p, self.max_tokens)
             cost += r.get("cost_usd", 0.0)
@@ -733,6 +816,7 @@ class Builder:
                 build = add_bed_heads(res["build"])
                 return {"ok": True, **build, "notes": notes_of(text), "program": prog, **extra,
                         **({"animation": res["animation"]} if res.get("animation") else {}),
+                        **({"entities": res["entities"]} if res.get("entities") else {}),
                         "warnings": warning_lines(res, after=base["lines"] if base else 0),
                         "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                            base)}
@@ -764,11 +848,12 @@ class Builder:
                 "warnings": max(0, (res or {}).get("stats", {}).get("warnings", 0) - (base or {}).get("warnings", 0)),
                 **({"frames": res["stats"]["frames"], "animated_blocks": res["stats"]["animated_blocks"]}
                    if res and res.get("animation") else {}),
+                **({"entities": len(res["entities"])} if res and res.get("entities") else {}),
                 **({"refined": True} if base else {})}
 
     def build_stream(self, prompt: str, size: str, min_interval: float = 0.4, model: str = "default",
                      improve: bool = False, refine: dict | None = None, animate: bool = False,
-                     share: str | None = None):
+                     share: str | None = None, references: bool = False):
         """Yield the /build/stream events (see the module docstring)."""
         if refine:
             model, improve = "teacher" if model == "agent" else model, False
@@ -782,7 +867,8 @@ class Builder:
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
         size = size if size in SIZES else DEFAULT_SIZE
-        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
+        rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate,
+               "entities": model == "teacher"}  # only the teacher is told about summon()
         grid = grid_of(rec["max_edge"])
         base = load_base(refine, rec["prompt"], grid) if refine else None
         messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
@@ -792,9 +878,19 @@ class Builder:
         gen = load = 0.0
         sent: dict = dict(base["map"]) if base else {}  # what the client has now
         if improve:
-            rec["prompt"], cost = self.improve(prompt, size, share)
+            rec["prompt"], cost = self.improve(prompt, size, share, rec["entities"])
             messages = [{"role": "user", "content": request_text(rec)}]
             yield {"type": "prompt", "prompt": rec["prompt"]}
+        refs = None
+        if not base and references and self.references and model == "teacher":
+            yield {"type": "note", "text": "searching the web for reference pictures..."}
+            found = self.reference_content(rec, model)
+            if found:
+                messages, refs, cost = [{"role": "user", "content": found[0]}], found[1], cost + found[2]
+            if refs:  # the mod lists them in chat, each with a link that opens the picture
+                yield {"type": "references", "items": refs}
+            else:
+                yield {"type": "note", "text": "no reference pictures found; building from the text alone"}
 
         def accept(text: str) -> bool:  # MLX: stop sampling at the first candidate that runs
             ran, _ = evaluate([text], rec["max_edge"], base)
@@ -838,7 +934,9 @@ class Builder:
                 put, gone = diff(sent, block_map(res["build"]))
                 yield {"type": "final", "ok": True, "set": put, "remove": gone, "notes": notes_of(text),
                        "program": prog, "warnings": warning_lines(res, after=base["lines"] if base else 0),
+                       **({"references": refs} if refs else {}),
                        **({"animation": res["animation"]} if res.get("animation") else {}),
+                        **({"entities": res["entities"]} if res.get("entities") else {}),
                        "info": self._info(backend, model, size, build, tried, t0, cold, load, gen, cost, res,
                                           base)}
                 return
@@ -993,7 +1091,7 @@ def parse_request(req, defaults: dict | None = None) -> dict:
         refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
     return {"prompt": prompt[:1000], "size": str(req.get("size", DEFAULT_SIZE)).lower(), "model": model,
             "improve": bool(req.get("improve")), "refine": refine, "animate": bool(req.get("animate")),
-            "share": str(req["batch"])[:80] if req.get("batch") else None}
+            "share": str(req["batch"])[:80] if req.get("batch") else None, "references": bool(req.get("references"))}
 
 
 def make_handler(builder: Builder):
@@ -1021,7 +1119,7 @@ def make_handler(builder: Builder):
             self.wfile.flush()
 
         def _stream(self, prompt: str, size: str, model: str, improve: bool, refine: dict | None,
-                    animate: bool = False, share: str | None = None) -> None:
+                    animate: bool = False, share: str | None = None, references: bool = False) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
@@ -1029,7 +1127,7 @@ def make_handler(builder: Builder):
             improved = None
             try:
                 for ev in builder.build_stream(prompt, size, model=model, improve=improve, refine=refine,
-                                               animate=animate, share=share):
+                                               animate=animate, share=share, references=references):
                     self._chunk({k: v for k, v in ev.items() if k not in ("_build", "rounds")})
                     if ev["type"] == "prompt":
                         improved = ev["prompt"]
@@ -1125,8 +1223,8 @@ def make_handler(builder: Builder):
                       f"{', animated' if animate and not refine else ''}"
                       f"{', refining ' + repr(refine['prompt']) if refine else ''}: {prompt}", flush=True)
                 if path == "/build/stream":
-                    return self._stream(prompt, size, model, improve, refine, animate, share)
-                out = builder.build(prompt, size, model, improve, refine, animate, share)
+                    return self._stream(prompt, size, model, improve, refine, animate, share, args["references"])
+                out = builder.build(prompt, size, model, improve, refine, animate, share, args["references"])
                 log_build(prompt, size, model, out, out.get("improved_prompt"), refine)
                 out.pop("rounds", None)
                 print(f"[build] -> ok={out['ok']} {json.dumps(out.get('info'))}", flush=True)
@@ -1157,9 +1255,12 @@ def main() -> None:
                     help="reply length limit; the base model often needs more than 6,000 to finish a program")
     ap.add_argument("--gpu-max-idle", type=float, default=30,
                     help="minutes without a build before a kept-on GPU (POST /gpu) is turned off")
-    ap.add_argument("--default-model", default="checkpoints/sft_v3_ministral8b",
+    ap.add_argument("--default-model", default="checkpoints/xl_r2_pos",
                     help='the distilled Ministral student for "model": "default": a checkpoint dir on the Modal '
                          'volume (Modal backend only; with --backend mlx the default is the MLX model)')
+    ap.add_argument("--no-references", dest="references", action="store_false",
+                    help='never show the teacher web reference pictures, even for a request with "references": true '
+                         '(up to three, one per image search; needs TAVILY_API_KEY)')
     ap.add_argument("--sft-model", default="checkpoints/sft_v3_r2",
                     help='the distilled Qwen student for "model": "sft": a checkpoint dir on the Modal volume')
     ap.add_argument("--teacher-model", default="claude-opus-5-5",
@@ -1185,7 +1286,7 @@ def main() -> None:
                               "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
                                                              system=AGENT_SYSTEM)},
                       improver=PromptImprover(args.improve_model), agent_rounds=args.agent_rounds,
-                      renderer=render_sheet)
+                      renderer=render_sheet, references=args.references)
     if backend.name == "modal":  # a kept-on GPU from before a restart would have no watchdog: reset it
         builder.set_gpu(False)
         threading.Thread(target=builder.watchdog, daemon=True).start()

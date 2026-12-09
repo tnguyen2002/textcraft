@@ -101,16 +101,15 @@ the build server running:
 
 ```
 /build a cozy medieval cottage with a thatched roof and a small garden
-/build large a stone well with a wooden roof
-/build large a gothic cathedral with flying buttresses and a rose window
+/build a gothic cathedral with flying buttresses and a rose window
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
-/build agent large a pirate ship with three masts     # Claude, then it reviews renders of its build and revises it
-/build teacher large a gothic cathedral
+/build teacher refs a gothic cathedral                # Claude, first shown three pictures found by web image search
+/build agent a pirate ship with three masts           # Claude, then it reviews renders of its build and revises it
 /build improve a stone well                            # an LLM first rewrites the prompt with more detail
-/build improve teacher large a gothic cathedral        # order: [improve] [teacher|agent] [size] description
-/build teacher xlarge a walled medieval town           # up to 128×128×128
+/build improve teacher a gothic cathedral              # order: [improve] [teacher|agent] description
+/build teacher a walled medieval town
 /build animate a dutch windmill with turning sails    # an animated build (the teacher); frames loop in the game
-/build animate large a lighthouse with a sweeping beam
+/build animate a lighthouse with a sweeping beam
 /refine add a chimney and swap the roof for dark oak   # change your last build
 /refine teacher make the windows taller                # the change written by Claude
 /build undo
@@ -119,9 +118,13 @@ the build server running:
 /build gpu off
 ```
 
-- Sizes: `large` (≤64 blocks) and `xlarge` (≤128, the default). An `xlarge`
-  program runs on a 128×128×128 grid instead of 64 and the request says so.
-- Model: put `teacher` first (before the size, if any) to have Claude Opus 5.5 write the build through the
+- Size: every build is `xlarge` (up to 128 blocks on every axis), the only size the student is trained on, so
+  the command takes no size. The program runs on a 128×128×128 grid and the request says so.
+- Reference pictures: `refs` after `teacher` (also with `improve` and `batch`) has the server write three image
+  searches from the request, fetch one picture for each (Tavily, `TAVILY_API_KEY` in `.env`) and show them to
+  Claude before it writes the build; chat lists each search with a link to its picture. Without the word the
+  teacher builds from the text alone, so the two can be compared. `mc/references.py`.
+- Model: put `teacher` first to have Claude Opus 5.5 write the build through the
   Anthropic API; without it the student on the server's backend writes it. The teacher needs
   `ANTHROPIC_API_KEY` in the server's environment or in the repo's `.env`, uses no GPU, writes one candidate
   per try, and streams like the student after a few seconds of thinking. A small build measured 12 s and
@@ -180,7 +183,7 @@ the build server running:
   build is finished, its redstone parts each get one update: dust connects, levers and torches power it, lamps
   light and powered pistons extend. Blocks that a piston pushes to a new position are not taken back by
   `/build undo`. TNT is never lit by this step, though a circuit that reaches it will light it.
-- `animate` (`/build animate [teacher|base|sft] [size] <description>`, or `/build <size> animate <description>`;
+- `animate` (`/build animate [teacher|base|sft] <description>`;
   the teacher unless another model is named) asks for an animated build: windmill sails turn, a flag waves, a lamp sweeps. The model draws the
   moving part as 2–8 frames with `frame()` (`dsl/spec_animation.md`, added to the request), and the mod plays
   them in a loop with command blocks: it writes each frame as a function into a datapack in the world
@@ -206,7 +209,6 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 | `serverUrl` | `http://127.0.0.1:8765` | the build server |
 | `prewarmOnJoin` | `true` | start the GPU when you join a world (`/build warm` does it by hand) |
 | `stream` | `true` | place blocks while the model writes the program (`false`: place the finished build at once) |
-| `defaultSize` | `xlarge` | size when the command names none (`large` or `xlarge`) |
 | `gap` | `3` | empty blocks between you and the build |
 | `clearArea` | `true` | clear existing blocks in the build's bounding box |
 | `redstoneUpdates` | `true` | after a build is placed, connect its redstone dust and power its circuits (`false`: leave redstone exactly as placed, inert) |

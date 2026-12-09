@@ -18,6 +18,7 @@ import math
 import numpy as np
 
 from . import blocks as B
+from . import entities as E
 
 
 class DSLError(Exception):
@@ -85,6 +86,7 @@ class Grid:
         self.frames: list[np.ndarray] = []
         self.frame_ticks: list[int] = []
         self._ticks = 0
+        self.entities: list[dict] = []  # summon(): see dsl.entities
 
     # --- internals ------------------------------------------------------------------------------
 
@@ -154,6 +156,15 @@ class Grid:
             view[np.isin(view, ids)] = val
         else:  # replace / destroy
             view[...] = val
+
+    # --- entities -------------------------------------------------------------------------------
+
+    def summon(self, x, y, z, entityType, options=None) -> None:
+        """One entity (an armor stand, a villager, an animal), like /summon: it stands at the centre of cell
+        x, z with its feet at height y. Entities are not part of the grid and are the same in every frame."""
+        if len(self.entities) >= E.MAX_ENTITIES:
+            raise DSLError(f"too many entities (at most {E.MAX_ENTITIES})")
+        self.entities.append(E.validate(x, y, z, entityType, options, self.size))
 
     # --- animation ------------------------------------------------------------------------------
 

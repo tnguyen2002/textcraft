@@ -18,8 +18,6 @@ public class BuildConfig {
     /** Start the model's GPU when you join a world, so the first /build streams almost at once. Costs a cold
      *  start (~$0.10-0.20 on Modal) each time you join, plus idle GPU time until you build. */
     public boolean prewarmOnJoin = true;
-    /** Size used when the command names none: large (64) or xlarge (128 blocks max edge). */
-    public String defaultSize = "xlarge";
     /** Empty blocks between the player and the near side of the build. */
     public int gap = 3;
     /** Clear existing blocks (terrain, trees) inside the build's bounding box, so rooms are not full of dirt. */
@@ -43,8 +41,6 @@ public class BuildConfig {
             if (Files.exists(path)) {
                 BuildConfig read = GSON.fromJson(Files.readString(path), BuildConfig.class);
                 if (read != null) cfg = read;
-                if (!"large".equals(cfg.defaultSize) && !"xlarge".equals(cfg.defaultSize))
-                    cfg.defaultSize = "xlarge"; // small and medium are gone; an old config may still name one
             }
             Files.writeString(path, GSON.toJson(cfg)); // add any new fields with their defaults
         } catch (IOException | RuntimeException e) {

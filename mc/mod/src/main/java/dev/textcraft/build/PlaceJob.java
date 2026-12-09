@@ -13,6 +13,7 @@ import net.minecraft.block.RedstoneLampBlock;
 import net.minecraft.block.RedstoneWireBlock;
 import net.minecraft.block.TrapdoorBlock;
 import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.entity.Entity;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.Clearable;
@@ -46,6 +47,8 @@ public class PlaceJob {
     private boolean open = false;
     /** Set once this job's build is complete: what /refine needs to change it (null for undo jobs). */
     public TextcraftBuild.Built built;
+    /** Entities this build spawned (armor stands, animals): removed again when the build is undone. */
+    public final List<UUID> entities = new ArrayList<>();
 
     public PlaceJob(ServerWorld world, UUID player, String label, List<Op> ops, boolean record) {
         this.world = world;
@@ -136,8 +139,18 @@ public class PlaceJob {
         return (int) parts.stream().filter(p -> world.getBlockState(p).emitsRedstonePower()).count();
     }
 
-    /** A job that puts back everything this job has changed so far (newest first). */
+    /** Remove the entities this build spawned (those in loaded chunks). */
+    public void removeEntities() {
+        for (UUID id : entities) {
+            Entity e = world.getEntity(id);
+            if (e != null) e.discard();
+        }
+        entities.clear();
+    }
+
+    /** A job that puts back everything this job has changed so far (newest first); the build's entities go now. */
     public PlaceJob undoJob() {
+        removeEntities();
         List<Op> back = new ArrayList<>(replaced);
         java.util.Collections.reverse(back);
         return new PlaceJob(world, player, "undo " + label, back, false);

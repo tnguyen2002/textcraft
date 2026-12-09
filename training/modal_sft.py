@@ -70,7 +70,8 @@ def train(name: str, data: str, epochs: float, lr: float, max_steps: int, save_s
     os.environ["TMPDIR"], tempfile.tempdir = "/vol/tmp", None
     os.environ["TENSORBOARD_LOGGING_DIR"] = f"/vol/runs/{name}"  # transformers 5 has no logging_dir argument
     out = Path("/vol/checkpoints") / name
-    mistral = "mistral" in model.lower()  # settings of Halo's examples/sft/ministral3 recipe
+    cfg_file = Path(model) / "config.json"  # a checkpoint on the volume: its path need not name the model family
+    mistral = "mistral" in model.lower() or (cfg_file.exists() and "mistral" in cfg_file.read_text().lower())  # settings of Halo's examples/sft/ministral3 recipe
     extra = {
         "conversation_field": "prompt",
         "assistant_message_template": "[/INST]" if mistral else "<|im_start|>assistant\n",

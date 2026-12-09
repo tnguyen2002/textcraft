@@ -158,6 +158,7 @@ def namespace(grid: Grid, seed: int = 0, warnings: list | None = None) -> dict:
         return call
 
     set_block, fill, frame = guarded(grid.safeSetBlock), guarded(grid.safeFill), guarded(grid.frame)
+    summon = guarded(grid.summon)
     ns = {"__builtins__": dict(_SAFE_BUILTINS)}
     ns["__builtins__"]["print"] = lambda *a, **k: None
     rnd = _Random(seed)
@@ -168,6 +169,8 @@ def namespace(grid: Grid, seed: int = 0, warnings: list | None = None) -> dict:
         safeFill=lambda x1, y1, z1, x2, y2, z2, blockType, options=None:
             fill(x1, y1, z1, x2, y2, z2, blockType, options),
         frame=lambda ticks=10: frame(ticks),  # animation (documented only for animated requests)
+        # entities (documented only when the request text carries dsl/spec_entities.md)
+        summon=lambda x, y, z, entityType, options=None: summon(x, y, z, entityType, options),
     )
     return ns
 
@@ -227,6 +230,9 @@ def run_program(source: str, size: int = 64, seed: int = 0, max_writes: int = 20
         stats["bbox"] = {"min": p.min(0).tolist(), "max": p.max(0).tolist(),
                          "size": (p.max(0) - p.min(0) + 1).tolist()}
     out = {"ok": True, "error": None, "build": build, "stats": stats, "warnings": warnings[:MAX_WARNINGS]}
+    if grid.entities:
+        out["entities"] = grid.entities
+        stats["entities"] = len(grid.entities)
     if animation:
         out["animation"] = animation
         stats["frames"] = len(animation["frames"])

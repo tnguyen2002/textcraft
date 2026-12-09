@@ -11,6 +11,7 @@ Text → Minecraft build model, post-trained with VLM-judged preferences (2 cand
 - **Build API + executor:** the model writes a Python program that calls two functions, `safeSetBlock` and `safeFill` (the helpers MC-Bench gives its models; wrappers over `/setblock` and `/fill`). It replaced the earlier ten-function DSL (`fill`, `walls`, `roof_gable`, ...) on Dec 6 2026. Invalid block names, states and options are warnings (the call is skipped). AST-whitelisted Python, run in a subprocess with a time limit; auto pane/fence/wall connections and door halves. The model-facing reference is `dsl/spec.md`.
 - **Student:** `/build` now runs the base Qwen3.5-4B with the reference in its system prompt and no post-training. The SFT and DPO checkpoints, and the programs under `data/` (teacher, SFT, DPO, eval), were written in the earlier DSL and no longer execute; retraining on the two-function API is not done.
 - **Next:** Claude-written builds for ~100 eval prompts, known-winner judge-validation pairs, small-judge vs Claude-judge comparison.
+- **To do:** let the student place people and animals. `summon()` (`dsl/spec_entities.md`: armor stands, villagers, animals) is only documented to the teacher (`/build teacher`); the student has never seen it. It needs teacher programs that use `summon()` in the training data and a retrain, and the renderer has to draw entities before the judge can score them.
 
 ## Minecraft: `/build` in-game
 
@@ -22,7 +23,7 @@ uv run python -m mc.server               # local build server on http://127.0.0.
 cd mc/mod && JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew build   # mod jar in mc/mod/build/libs/
 ```
 
-Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build large|xlarge <text>`, xlarge by default, `/refine <change>` to alter the last build, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
+Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (always up to 128 blocks across; `/refine <change>` to alter the last build, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
 
 ## Setup on a new machine
 
