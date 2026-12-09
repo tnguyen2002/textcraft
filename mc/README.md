@@ -105,8 +105,6 @@ the build server running:
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
 /build teacher refs a gothic cathedral                # Claude, first shown three pictures found by web image search
 /build agent a pirate ship with three masts           # Claude, then it reviews renders of its build and revises it
-/build improve a stone well                            # an LLM first rewrites the prompt with more detail
-/build improve teacher a gothic cathedral              # order: [improve] [teacher|agent] description
 /build teacher a walled medieval town
 /build animate a dutch windmill with turning sails    # an animated build (the teacher); frames loop in the game
 /build animate a lighthouse with a sweeping beam
@@ -155,11 +153,11 @@ the build server running:
   The student is the base model reading that reference from its system prompt, so it fails much more often
   than the teacher: of four small builds on Dec 6 2026, two came out as real builds, one came back empty and one
   had no program that ran (invalid block names and states, a syntax error).
-- `improve` (first word) sends the description to Claude (the `--teacher-model`, low effort) to be rewritten
-  as a more detailed request: same subject, with concrete form, Minecraft materials and features, scaled to
-  the size limit, at most ~90 words. The rewritten prompt is shown in chat and used for the build, with any
-  model. It adds a few seconds and ~$0.01, and needs `ANTHROPIC_API_KEY` like the teacher. Over HTTP it is
-  `"improve": true`.
+- Every request is first rewritten into a more detailed one (the mod always sends `"improve": true`): same
+  subject, with concrete form, Minecraft materials and features, scaled to the size limit. The rewrite is done
+  by `--improve-model` on OpenRouter (`OPENROUTER_API_KEY`), is shown in chat and is used for the build, with
+  any model. It adds a few seconds. The word `improve` is still accepted but changes nothing. Over HTTP the
+  default is `"improve": false`.
 - `/refine <change>` alters your last build instead of making a new one. The model is sent the original
   request, the program that produced the build and the change you asked for, and it writes only the code for
   the change. That code runs after the earlier program on the same grid (it can use its variables and

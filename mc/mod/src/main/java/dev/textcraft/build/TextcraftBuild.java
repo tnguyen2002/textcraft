@@ -179,7 +179,7 @@ public class TextcraftBuild implements ModInitializer {
         //   no model word: the server's default, the distilled Ministral student; base: the Qwen student before
         //   training; sft: the distilled Qwen student (the distilled ones always have their requests rewritten
         //   into detailed ones first, as their training prompts were)
-        //   improve: an LLM first rewrites the description into a more detailed one
+        //   improve: accepted for old habits; every request is now rewritten into a more detailed one first
         //   teacher refs: Claude, first shown three pictures found by web image search (off without the word)
         //   teacher: Claude; agent: Claude, which is then shown
         //   renders of its build and revises it
@@ -374,7 +374,7 @@ public class TextcraftBuild implements ModInitializer {
                         ? count + (animate_ ? " animated " : " ") + size + " builds side by side"
                         : (animate_ ? "an animated " : "a ") + size + " build")
                         + (model_.isEmpty() ? "" : " with the " + model_ + " model")
-                        + (improve ? ", improving the prompt first" : "")
+                        + ", improving the prompt first"
                         + (refs ? ", with reference pictures from the web" : "") + ": ").formatted(Formatting.GRAY)
                 .append(Text.literal(prompt_).formatted(Formatting.WHITE)), false);
 
@@ -392,7 +392,7 @@ public class TextcraftBuild implements ModInitializer {
             body.addProperty("prompt", prompt);
             body.addProperty("size", size);
             if (!model.isEmpty()) body.addProperty("model", model);
-            if (improve) body.addProperty("improve", true);
+            body.addProperty("improve", true); // always: a detailed request makes a better build, whatever the model
             if (animate) body.addProperty("animate", true);
             if (refs) body.addProperty("references", true); // the teacher is shown pictures found by web search
             if (count > 1) body.addProperty("batch", share); // the server rewrites the prompt once for all of them
