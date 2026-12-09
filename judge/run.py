@@ -108,13 +108,13 @@ def parse_verdict(text: str) -> dict:
         except json.JSONDecodeError:
             continue
         w = str(d.get("winner", "")).strip().upper()
-        if w in ("A", "B", "TIE", "NEITHER"):  # "neither": both builds miss the request (a pair to drop)
-            return {"winner": w if w in ("A", "B") else w.lower(), "confidence": d.get("confidence"),
+        if w in ("A", "B", "TIE"):
+            return {"winner": w if w != "TIE" else "tie", "confidence": d.get("confidence"),
                     "reasoning": d.get("reasoning")}
-    m = re.search(r'winner"?\s*[:=]\s*"?(A|B|tie|neither)\b', text, re.IGNORECASE)
+    m = re.search(r'winner"?\s*[:=]\s*"?(A|B|tie)\b', text, re.IGNORECASE)
     if m:
         w = m.group(1).upper()
-        return {"winner": w if w in ("A", "B") else w.lower(), "confidence": None, "reasoning": None}
+        return {"winner": w if w != "TIE" else "tie", "confidence": None, "reasoning": None}
     return {"winner": None, "confidence": None, "reasoning": None}
 
 
@@ -153,7 +153,7 @@ class MLXJudge:
 class OpenRouterJudge:
     concurrent = True
 
-    def __init__(self, model: str, max_tokens: int, effort: str, system: str | None = None) -> None:
+    def __init__(self, model: str, max_tokens: int, effort: str) -> None:
         import openai
 
         key = os.environ.get("OPENROUTER_API_KEY")
@@ -162,7 +162,6 @@ class OpenRouterJudge:
         self.client = openai.AsyncOpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, max_retries=5,
                                          timeout=600)
         self.model, self.max_tokens, self.effort = model, max_tokens, effort
-        self.system = system or SYSTEM  # default SYSTEM; training/dpo_round.py passes judge/prompts/dpo_judge.txt
 
     async def judge(self, prompt: str, img_a: Path, img_b: Path | None) -> dict:
         images = [img_a] if img_b is None else [img_a, img_b]
@@ -170,7 +169,7 @@ class OpenRouterJudge:
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64(p)}"}} for p in images]
         resp = await self.client.chat.completions.create(
             model=self.model, max_tokens=self.max_tokens, temperature=0.0,
-            messages=[{"role": "system", "content": self.system}, {"role": "user", "content": content}],
+            messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}],
             extra_body={"reasoning": {"effort": self.effort}, "usage": {"include": True}},
         )
         if not resp.choices:
