@@ -220,8 +220,8 @@ Commands:
 
 | command | |
 |---|---|
-| `/build <description>` | medium size (up to 32 blocks across) |
-| `/build small <description>` / `/build large <description>` | up to 16 / 64 blocks across |
+| `/build <description>` | xlarge size (up to 128 blocks across) |
+| `/build large <description>` | up to 64 blocks across |
 | `/build animate <description>` | an animated build written by the teacher (e.g. a windmill whose sails turn); needs the Anthropic key |
 | `/refine <change>` | change your last build (e.g. `/refine add a chimney`); can be repeated |
 | `/build undo` | take back your last build or refinement (up to 5; also stops a build in progress) |

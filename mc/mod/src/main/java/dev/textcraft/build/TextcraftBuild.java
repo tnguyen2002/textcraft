@@ -53,7 +53,7 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 /**
- * /build [small|medium|large] <description>: asks the local textcraft build server for a build and places it
+ * /build [large|xlarge] <description> (xlarge, up to 128 blocks, unless the config says otherwise): asks the local textcraft build server for a build and places it
  * in front of the player, facing them. By default blocks appear while the model is still writing the program
  * (/build/stream). /build undo takes back the last build, or stops and takes back one in progress.
  * /build batch <count> ...: the same request built `count` times at once, side by side in a row in front of the
@@ -70,7 +70,7 @@ public class TextcraftBuild implements ModInitializer {
     private static final int GRID_CENTRE = 32;
     /** The most builds one /build batch makes. */
     private static final int MAX_BATCH = 8;
-    private static final Map<String, Integer> SIZE_EDGE = Map.of("small", 16, "medium", 32, "large", 64, "xlarge", 128);
+    private static final Map<String, Integer> SIZE_EDGE = Map.of("large", 64, "xlarge", 128);
 
     private static BuildConfig config;
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
@@ -164,7 +164,7 @@ public class TextcraftBuild implements ModInitializer {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
         }));
-        // /build [improve] [teacher|agent|base|sft] [small|medium|large|xlarge] <description>
+        // /build [improve] [teacher|agent|base|sft] [large|xlarge] <description>
         //   no model word: the server's default, the distilled Ministral student; base: the Qwen student before
         //   training; sft: the distilled Qwen student (the distilled ones always have their requests rewritten
         //   into detailed ones first, as their training prompts were)
@@ -179,7 +179,7 @@ public class TextcraftBuild implements ModInitializer {
                 ArgumentBuilder<ServerCommandSource, ?> top = improve ? CommandManager.literal("improve") : base;
                 for (String model : new String[]{"teacher", "agent", "base", "sft", ""}) {
                     ArgumentBuilder<ServerCommandSource, ?> node = model.isEmpty() ? top : CommandManager.literal(model);
-                    for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
+                    for (String size : new String[]{"large", "xlarge"}) {
                         node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
                                 .executes(c -> request(c, size, model, improve, batch, false))));
                     }
@@ -197,7 +197,7 @@ public class TextcraftBuild implements ModInitializer {
         for (String model : new String[]{"teacher", "base", "sft", ""}) {
             var node = model.isEmpty() ? animate : CommandManager.literal(model);
             String m = model.isEmpty() ? "teacher" : model;
-            for (String size : new String[]{"small", "medium", "large", "xlarge"}) {
+            for (String size : new String[]{"large", "xlarge"}) {
                 node.then(CommandManager.literal(size).then(CommandManager.argument("description", StringArgumentType.greedyString())
                         .executes(c -> request(c, size, m, false, false, true))));
             }
@@ -373,7 +373,7 @@ public class TextcraftBuild implements ModInitializer {
         MinecraftServer server = src.getServer();
         Direction facing = player.getHorizontalFacing();
         Direction right = facing.rotateYClockwise();
-        int edge = SIZE_EDGE.getOrDefault(size, 32);
+        int edge = SIZE_EDGE.getOrDefault(size, 128);
         int pitch = edge + Math.max(4, edge / 4); // a batch stands in a row across the player's view, centred
         String share = UUID.randomUUID().toString();
         for (int slot = 0; slot < count; slot++) {

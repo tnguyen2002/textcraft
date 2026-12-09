@@ -1,6 +1,6 @@
 """Local build server for the Minecraft /build command.
 
-POST /build {"prompt": "a small stone watchtower", "size": "small|medium|large|xlarge",
+POST /build {"prompt": "a small stone watchtower", "size": "large|xlarge" (default xlarge),
              "model": "default|base|sft|teacher|agent", "improve": false, "animate": false}
      "model" is optional: "default" is the Ministral 3 8B student distilled from the teacher (--default-model,
      on Modal; it gets a one-line system message, and its requests are always rewritten into detailed ones
@@ -106,7 +106,8 @@ from render.client import render_sheet
 # update_autoscaler is deprecated for Functions, but Cls instances (modal 1.7) have no .autoscaler yet
 warnings.filterwarnings("ignore", message=".*update_autoscaler.*")
 
-SIZES = {"small": 16, "medium": 32, "large": 64, "xlarge": 128}
+SIZES = {"large": 64, "xlarge": 128}  # the max edge in blocks; small and medium were dropped (xlarge is the default)
+DEFAULT_SIZE = "xlarge"
 
 
 def grid_of(max_edge: int) -> int:
@@ -708,7 +709,7 @@ class Builder:
         backend = self.backend_for(model)
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
-        size = size if size in SIZES else "medium"
+        size = size if size in SIZES else DEFAULT_SIZE
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
         base = load_base(refine, rec["prompt"], grid_of(rec["max_edge"])) if refine else None
         messages = [{"role": "user", "content": refine_text(rec, base) if base else request_text(rec)}]
@@ -780,7 +781,7 @@ class Builder:
         backend = self.backend_for(model)
         n = getattr(backend, "n", self.n)
         improve = (improve or getattr(backend, "improve", False)) and not refine and self.improver is not None
-        size = size if size in SIZES else "medium"
+        size = size if size in SIZES else DEFAULT_SIZE
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size], "animate": animate}
         grid = grid_of(rec["max_edge"])
         base = load_base(refine, rec["prompt"], grid) if refine else None
@@ -858,7 +859,7 @@ class Builder:
         last program that ran; the final event carries "rounds" (one entry per reply, for the log) and
         "_build" (palette + blocks, for the non-streaming endpoint). Neither is sent to the client."""
         backend = self.backend_for("agent")
-        size = size if size in SIZES else "medium"
+        size = size if size in SIZES else DEFAULT_SIZE
         rec = {"prompt": prompt.strip(), "size": size, "max_edge": SIZES[size]}
         grid = grid_of(rec["max_edge"])
         yield {"type": "start", "size": size, "max_edge": rec["max_edge"], "grid": grid, "backend": backend.name}
@@ -990,7 +991,7 @@ def parse_request(req, defaults: dict | None = None) -> dict:
         if not isinstance(refine, dict) or not str(refine.get("program") or "").strip():
             raise ValueError('"refine" needs the "program" of the build to refine')
         refine = {"program": str(refine["program"]), "prompt": str(refine.get("prompt") or "").strip()[:1000]}
-    return {"prompt": prompt[:1000], "size": str(req.get("size", "medium")).lower(), "model": model,
+    return {"prompt": prompt[:1000], "size": str(req.get("size", DEFAULT_SIZE)).lower(), "model": model,
             "improve": bool(req.get("improve")), "refine": refine, "animate": bool(req.get("animate")),
             "share": str(req["batch"])[:80] if req.get("batch") else None}
 

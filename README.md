@@ -22,7 +22,7 @@ uv run python -m mc.server               # local build server on http://127.0.0.
 cd mc/mod && JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew build   # mod jar in mc/mod/build/libs/
 ```
 
-Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build small|medium|large <text>`, `/refine <change>` to alter the last build, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
+Then install Fabric Loader + Fabric API for 1.20.1, copy the jar to `.minecraft/mods/`, open a world with cheats on, and type `/build a stone watchtower` (also `/build large|xlarge <text>`, xlarge by default, `/refine <change>` to alter the last build, `/build undo`). A warm build takes ~15 s and ~$0.02 of GPU; the first after an idle period adds a ~4 min cold start (~$0.27).
 
 ## Setup on a new machine
 

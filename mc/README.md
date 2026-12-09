@@ -101,7 +101,7 @@ the build server running:
 
 ```
 /build a cozy medieval cottage with a thatched roof and a small garden
-/build small a stone well with a wooden roof
+/build large a stone well with a wooden roof
 /build large a gothic cathedral with flying buttresses and a rose window
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
 /build agent large a pirate ship with three masts     # Claude, then it reviews renders of its build and revises it
@@ -119,8 +119,8 @@ the build server running:
 /build gpu off
 ```
 
-- Sizes: `small` (≤16 blocks), `medium` (≤32, the default), `large` (≤64), `xlarge` (≤128). An `xlarge`
-  program runs on a 128×128×128 grid instead of 64 and the request says so. It is meant for `teacher`.
+- Sizes: `large` (≤64 blocks) and `xlarge` (≤128, the default). An `xlarge`
+  program runs on a 128×128×128 grid instead of 64 and the request says so.
 - Model: put `teacher` first (before the size, if any) to have Claude Opus 5.5 write the build through the
   Anthropic API; without it the student on the server's backend writes it. The teacher needs
   `ANTHROPIC_API_KEY` in the server's environment or in the repo's `.env`, uses no GPU, writes one candidate
@@ -206,7 +206,7 @@ clients don't need it). The server then calls the build server, so `serverUrl` m
 | `serverUrl` | `http://127.0.0.1:8765` | the build server |
 | `prewarmOnJoin` | `true` | start the GPU when you join a world (`/build warm` does it by hand) |
 | `stream` | `true` | place blocks while the model writes the program (`false`: place the finished build at once) |
-| `defaultSize` | `medium` | size when the command names none |
+| `defaultSize` | `xlarge` | size when the command names none (`large` or `xlarge`) |
 | `gap` | `3` | empty blocks between you and the build |
 | `clearArea` | `true` | clear existing blocks in the build's bounding box |
 | `redstoneUpdates` | `true` | after a build is placed, connect its redstone dust and power its circuits (`false`: leave redstone exactly as placed, inert) |
