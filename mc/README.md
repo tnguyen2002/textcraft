@@ -117,7 +117,7 @@ the build server running:
 
 - **Batch holograms**: `/build batch <count> ...` writes `count` candidates of the request at once (the
   streams run side by side). With the mod also on your client (singleplayer, or the mod installed client-side),
-  nothing is placed yet: the candidate you are looking at is drawn as a see-through ghost build (true block colours, like a schematic preview, inside an outline of its box) where
+  nothing is placed yet: the candidate you are looking at is drawn as a see-through ghost build (true block colours, like a schematic preview) where
   the build would stand, growing as its program streams in, and the top of the screen says which candidate it
   is, how far along it is and which keys do what. ← / → switch candidate, Enter places the one shown (terrain
   cleared, figures spawned, a build of its own for `/build undo` and `/refine`), Backspace discards them all;

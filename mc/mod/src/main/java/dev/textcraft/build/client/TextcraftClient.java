@@ -148,10 +148,10 @@ public class TextcraftClient implements ClientModInitializer {
         ctx.drawCenteredTextWithShadow(mc.textRenderer, Text.literal("Candidate " + (b.shown + 1) + " / " + b.candidates.length)
                 .formatted(Formatting.AQUA, Formatting.BOLD)
                 .append(Text.literal("   " + ready + " of " + b.candidates.length + " ready").formatted(Formatting.GRAY)), x, y, 0xFFFFFF);
-        ctx.drawCenteredTextWithShadow(mc.textRenderer, Text.literal(state).formatted(colour), x, y + 11, 0xFFFFFF);
-        String prompt = b.prompt.length() > 70 ? b.prompt.substring(0, 67) + "…" : b.prompt;
-        ctx.drawCenteredTextWithShadow(mc.textRenderer, Text.literal("\"" + prompt + "\"").formatted(Formatting.GRAY, Formatting.ITALIC), x, y + 22, 0xFFFFFF);
-        ctx.drawCenteredTextWithShadow(mc.textRenderer, Text.empty()
+        small(ctx, Text.literal(state).formatted(colour), x, y + 11);
+        String prompt = b.prompt.length() > 90 ? b.prompt.substring(0, 87) + "…" : b.prompt;
+        small(ctx, Text.literal("\"" + prompt + "\"").formatted(Formatting.GRAY, Formatting.ITALIC), x, y + 18);
+        small(ctx, Text.empty()
                 .append(previous.getBoundKeyLocalizedText().copy().formatted(Formatting.WHITE))
                 .append(Text.literal(" / ").formatted(Formatting.DARK_GRAY))
                 .append(next.getBoundKeyLocalizedText().copy().formatted(Formatting.WHITE))
@@ -159,6 +159,16 @@ public class TextcraftClient implements ClientModInitializer {
                 .append(place.getBoundKeyLocalizedText().copy().formatted(Formatting.WHITE))
                 .append(Text.literal(" place   ").formatted(Formatting.GRAY))
                 .append(discard.getBoundKeyLocalizedText().copy().formatted(Formatting.WHITE))
-                .append(Text.literal(" discard all").formatted(Formatting.GRAY)), x, y + 35, 0xFFFFFF);
+                .append(Text.literal(" discard all").formatted(Formatting.GRAY)), x, y + 26);
+    }
+
+    /** The smaller lines under the title (status, prompt, keys): 60% of the normal text size, centred on x. */
+    private static void small(DrawContext ctx, Text text, int x, int y) {
+        float s = 0.6f;
+        ctx.getMatrices().push();
+        ctx.getMatrices().translate(x, y, 0);
+        ctx.getMatrices().scale(s, s, 1f);
+        ctx.drawCenteredTextWithShadow(MinecraftClient.getInstance().textRenderer, text, 0, 0, 0xFFFFFF);
+        ctx.getMatrices().pop();
     }
 }
