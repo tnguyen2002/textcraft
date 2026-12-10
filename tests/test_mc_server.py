@@ -482,3 +482,24 @@ def test_a_teacher_rewrite_may_add_people_and_a_student_rewrite_may_not():
     b.build("a gate", "small", model="teacher", improve=True)
     b.build("a gate", "small", improve=True)
     assert seen == [True, False] and "with a guard" in teacher.seen
+
+
+def test_a_student_told_about_summon_gets_people_in_its_rewrite_but_not_the_entity_reference():
+    seen = []
+
+    def improver(prompt, size, max_edge, entities=False):
+        seen.append(entities)
+        return prompt + " with a guard", 0.0
+
+    student = FakeAnimate([PEOPLED])
+    student.summon = True  # as the default ModalBackend(..., summon=True)
+    b = Builder(student, n=1, tries=1, temp=1, min_p=0.05, max_tokens=10, improver=improver)
+    out = b.build("a gate", "small", improve=True)
+    assert seen == [True] and "with a guard" in student.seen
+    assert "summon(x, y, z, entityType" not in student.seen  # the long reference stays out of its request
+    assert out["ok"] and len(out["entities"]) == 1
+
+
+def test_the_student_system_message_mentions_summon():
+    from mc.server import STUDENT_SYSTEM
+    assert "summon(x, y, z, entityType, options)" in STUDENT_SYSTEM
