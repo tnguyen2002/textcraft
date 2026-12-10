@@ -103,7 +103,7 @@ the build server running:
 /build a cozy medieval cottage with a thatched roof and a small garden
 /build a gothic cathedral with flying buttresses and a rose window
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
-/build teacher refs a gothic cathedral                # Claude, first shown three pictures found by web image search
+/build refs a gothic cathedral                        # Claude, first shown three pictures found by web image search
 /build agent a pirate ship with three masts           # Claude, then it reviews renders of its build and revises it
 /build teacher a walled medieval town
 /build animate a dutch windmill with turning sails    # an animated build (the teacher); frames loop in the game
@@ -118,7 +118,8 @@ the build server running:
 
 - Size: every build is `xlarge` (up to 128 blocks on every axis), the only size the student is trained on, so
   the command takes no size. The program runs on a 128×128×128 grid and the request says so.
-- Reference pictures: `refs` after `teacher` (also with `improve` and `batch`) has the server write three image
+- Reference pictures: `refs` (or `teacher refs`; also with `improve` and `batch`; only Claude is shown
+  pictures, so `refs` alone means the teacher) has the server write three image
   searches from the request, fetch one picture for each (Tavily, `TAVILY_API_KEY` in `.env`) and show them to
   Claude before it writes the build; chat lists each search with a link to its picture. Without the word the
   teacher builds from the text alone, so the two can be compared. `mc/references.py`.

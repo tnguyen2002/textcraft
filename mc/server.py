@@ -1249,7 +1249,8 @@ def main() -> None:
                     help="candidates sampled per try (in parallel; with more than one, the first that passes "
                          "them that ran is kept, unless the one you watched ran too)")
     ap.add_argument("--tries", type=int, default=2, help="batches before giving up")
-    ap.add_argument("--temp", type=float, default=1.0)
+    ap.add_argument("--temp", type=float, default=0.7,
+                    help="sampling temperature for the students (the teacher does not use it)")
     ap.add_argument("--min-p", type=float, default=0.05)
     ap.add_argument("--max-tokens", type=int, default=12288,
                     help="reply length limit; the base model often needs more than 6,000 to finish a program")

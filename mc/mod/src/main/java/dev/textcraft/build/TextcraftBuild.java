@@ -180,7 +180,7 @@ public class TextcraftBuild implements ModInitializer {
         //   training; sft: the distilled Qwen student (the distilled ones always have their requests rewritten
         //   into detailed ones first, as their training prompts were)
         //   improve: accepted for old habits; every request is now rewritten into a more detailed one first
-        //   teacher refs: Claude, first shown three pictures found by web image search (off without the word)
+        //   refs (or teacher refs): Claude, first shown three pictures found by web image search (off without the word)
         //   teacher: Claude; agent: Claude, which is then shown
         //   renders of its build and revises it
         // /build batch <count> [improve] [model] <description>: `count` builds of the request at once, in a row
@@ -193,9 +193,11 @@ public class TextcraftBuild implements ModInitializer {
                     ArgumentBuilder<ServerCommandSource, ?> node = model.isEmpty() ? top : CommandManager.literal(model);
                     node.then(CommandManager.argument("description", StringArgumentType.greedyString())
                             .executes(c -> request(c, SIZE, model, improve, batch, false, false)));
-                    if (model.equals("teacher")) // /build teacher refs <description>: web reference pictures first
-                        node.then(CommandManager.literal("refs").then(CommandManager.argument("description", StringArgumentType.greedyString())
-                                .executes(c -> request(c, SIZE, model, improve, batch, false, true))));
+                    // /build refs <description> and /build teacher refs <description>: web reference pictures
+                    // first. Only Claude is shown pictures, so refs alone also means the teacher.
+                    if (model.equals("teacher") || model.isEmpty())
+                        (model.isEmpty() ? top : node).then(CommandManager.literal("refs").then(CommandManager.argument("description", StringArgumentType.greedyString())
+                                .executes(c -> request(c, SIZE, "teacher", improve, batch, false, true))));
                     if (!model.isEmpty()) top.then(node);
                 }
                 if (improve) base.then(top);

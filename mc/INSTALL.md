@@ -221,7 +221,7 @@ Commands:
 | command | |
 |---|---|
 | `/build <description>` | a build up to 128 blocks across (the one size) |
-| `/build teacher refs <description>` | written by Claude after it is shown three pictures found by web image search; needs the Anthropic and Tavily keys |
+| `/build refs <description>` | written by Claude after it is shown three pictures found by web image search; needs the Anthropic and Tavily keys |
 | `/build animate <description>` | an animated build written by the teacher (e.g. a windmill whose sails turn); needs the Anthropic key |
 | `/refine <change>` | change your last build (e.g. `/refine add a chimney`); can be repeated |
 | `/build undo` | take back your last build or refinement (up to 5; also stops a build in progress) |
