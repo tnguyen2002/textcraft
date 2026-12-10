@@ -1,4 +1,4 @@
-"""Training curves: the SFT and DPO jobs (training/modal_sft.py, modal_dpo.py) write TensorBoard event files to
+"""Training curves: the SFT jobs (training/modal_sft.py) write TensorBoard event files to
 runs/<checkpoint name>/ on the Modal volume `textcraft`. This pulls them here, shows them, and shares them.
 
     uv run python -m training.runs list                       # runs on the volume

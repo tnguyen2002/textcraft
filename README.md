@@ -1,15 +1,13 @@
 # textcraft
 
-Text → Minecraft build model, post-trained with VLM-judged preferences (2 candidates per prompt → judge picks the better one from 5 rendered views each → DPO). The full design is in [PLAN.md](PLAN.md).
-
-**Earlier trained model (Hugging Face):** DPO round 3 on Qwen3.5-4B, [tnguyen2002/textcraft-qwen3.5-4b](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b) (bf16) and [tnguyen2002/textcraft-qwen3.5-4b-mlx](https://huggingface.co/tnguyen2002/textcraft-qwen3.5-4b-mlx) (MLX). It writes the earlier 10-function DSL, so it only works with the code at commit [`ac23ff3`](https://github.com/tnguyen2002/textcraft/tree/ac23ff3), not with this branch.
+Text → Minecraft build model, post-trained with GRPO, rewarded by a VLM grader that scores each build 0–100 from rendered views (`judge/grade.py`). The full design is in [PLAN.md](PLAN.md).
 
 ## Status
 
 - **Prompts:** done. 53,004 train and 500 eval prompts in `data/prompts/` (see `stats.json`).
 - **Renderer:** working prototype. It renders 5 views per build with real Minecraft textures, plus A-vs-B comparison sheets.
 - **Build API + executor:** the model writes a Python program that calls two functions, `safeSetBlock` and `safeFill` (the helpers MC-Bench gives its models; wrappers over `/setblock` and `/fill`). It replaced the earlier ten-function DSL (`fill`, `walls`, `roof_gable`, ...) on Dec 6 2026. Invalid block names, states and options are warnings (the call is skipped). AST-whitelisted Python, run in a subprocess with a time limit; auto pane/fence/wall connections and door halves. The model-facing reference is `dsl/spec.md`.
-- **Student:** `/build` now runs the base Qwen3.5-4B with the reference in its system prompt and no post-training. The SFT and DPO checkpoints, and the programs under `data/` (teacher, SFT, DPO, eval), were written in the earlier DSL and no longer execute; retraining on the two-function API is not done.
+- **Student:** `/build` now runs the base Qwen3.5-4B with the reference in its system prompt and no post-training. The earlier SFT checkpoints, and the programs under `data/` (teacher, SFT, eval), were written in the earlier DSL and no longer execute; retraining on the two-function API is not done.
 - **Next:** Claude-written builds for ~100 eval prompts, known-winner judge-validation pairs, small-judge vs Claude-judge comparison.
 - **To do:** let the student place people and animals. `summon()` (`dsl/spec_entities.md`: armor stands, villagers, animals) is only documented to the teacher (`/build teacher`); the student has never seen it. It needs teacher programs that use `summon()` in the training data and a retrain, and the renderer has to draw entities before the judge can score them.
 

@@ -4,7 +4,7 @@ Halo prints a dict per logging step ({'loss': ...}) and per eval ({'eval_loss': 
 each log and draws one chart per metric with a line per run. Rerun while a job is training to refresh.
 
 Usage:
-    uv run python -m training.plot_logs data/dpo/r3/train.log data/dpo/r4/train.log --out render/out/loss_curves.html
+    uv run python -m training.plot_logs data/runs/sft_a.log data/runs/sft_b.log --out render/out/loss_curves.html
 """
 
 from __future__ import annotations
@@ -18,11 +18,6 @@ from pathlib import Path
 METRICS = [  # (key, title, from eval lines?)
     ("loss", "Train loss", False),
     ("eval_loss", "Held-out loss (lower is better)", True),
-    ("rewards/accuracies", "Train preference accuracy", False),
-    ("eval_rewards/accuracies", "Held-out preference accuracy (higher is better)", True),
-    ("rewards/margins", "Train reward margin (chosen − rejected)", False),
-    ("eval_rewards/margins", "Held-out reward margin", True),
-    ("logps/chosen", "Log-prob of chosen replies (should not slide far down)", False),
     ("grad_norm", "Gradient norm", False),
 ]
 
@@ -50,8 +45,8 @@ def parse(path: Path, log_every: int, eval_every: int) -> dict[str, list[tuple[i
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("logs", nargs="+", type=Path)
-    ap.add_argument("--log-every", type=int, default=2, help="logging_steps (2 for DPO, 5 for SFT)")
-    ap.add_argument("--eval-every", type=int, default=25, help="eval_steps (25 for DPO, 50 for SFT)")
+    ap.add_argument("--log-every", type=int, default=5, help="logging_steps (5 for SFT)")
+    ap.add_argument("--eval-every", type=int, default=50, help="eval_steps (50 for SFT)")
     ap.add_argument("--smooth", type=int, default=5, help="rolling mean window over train log points (1 = raw)")
     ap.add_argument("--out", type=Path, default=Path("render/out/loss_curves.html"))
     args = ap.parse_args()

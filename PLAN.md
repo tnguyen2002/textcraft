@@ -1,8 +1,6 @@
-# TextCraft — Text → Minecraft Structure, Post-Trained with VLM Preferences
+# TextCraft — Text → Minecraft Structure, Post-Trained with GRPO on a VLM Grader
 
-Goal: a model that takes a text prompt ("a mossy stone watchtower with a spiral staircase") and produces a Minecraft build, then improves build quality through preference post-training (policy samples 2 candidates → VLM judge picks the better one → DPO).
-
-> Note on "KPO": I'm assuming you meant **DPO** (Direct Preference Optimization), which fits pairwise "A beats B" data directly. **KTO** is the close cousin for unpaired good/bad labels. The pipeline below produces pairs, so DPO is the default. KTO is a drop-in swap if you later want to use single-sample thumbs-up/down data.
+Goal: a model that takes a text prompt ("a mossy stone watchtower with a spiral staircase") and produces a Minecraft build, then improves build quality with GRPO (the policy samples several builds per prompt → the VLM grader, `judge/grade.py`, scores each 0–100 → the scores are the reward).
 
 ---
 
@@ -50,9 +48,9 @@ safeFill(x1, y1, z1, x2, y2, z2, blockType, options=None) # a box with inclusive
 - Executor: run in a subprocess with no imports, a time limit (2 s), and a block-count cap, with AST
   whitelisting.
 
-**Consequence:** every program written for the ten-function DSL (the teacher programs, SFT sets, DPO pairs and
-eval builds of §5 and §8) no longer executes. They were removed from `data/` (still in git history at commit
-`ac23ff3`), and the SFT and DPO checkpoints write the old DSL. Phases 2–4 have to be redone on the new API (§5).
+**Consequence:** every program written for the ten-function DSL (the teacher programs, SFT sets and
+eval builds of §5) no longer executes. They were removed from `data/` (still in git history at commit
+`ac23ff3`), and the SFT checkpoints write the old DSL. Phases 2–4 have to be redone on the new API (§5).
 
 ### Export to Minecraft
 - `.schem` (Sponge schematic) via `nbtlib` or `mcschematic`, pasted with WorldEdit. This is the simplest path.
@@ -86,12 +84,12 @@ The judge should see builds the way a player would: real textures, block models 
 | 1 | Prompt generation | ~50k train prompts plus 500 frozen eval prompts |
 | 2 | Cold-start SFT (critical; see below) | SFT policy that produces valid, sensible builds |
 | 3 | Judge validation (no hand-labels) | judge prompt plus measured accuracy on ~1–2k auto-generated known-winner pairs |
-| 4 | DPO: one round on the SFT model | DPO policy |
+| 4 | GRPO on the SFT model, rewarded by the VLM grader | GRPO policy |
 | 5 | Evaluation and export | win rates, demos, `.schem` files |
 
-**Status (Dec 6, 2026):** phases 0–4 were completed on the ten-function DSL (DPO r3 beat SFT 59% / 63%, §5).
+**Status (Dec 6, 2026):** phases 0–3 were completed on the ten-function DSL (§5).
 After the switch to the two-function API (§1), phase 0 and phase 3 (renderer, judge, filters) carry over
-unchanged, phase 1 has a new prompt set (v2, §4), and phases 2 and 4 (SFT data, SFT, DPO) have to be rerun.
+unchanged, phase 1 has a new prompt set (v2, §4), and phases 2 and 4 (SFT data, SFT, GRPO) have to be rerun.
 Until then the in-game `/build` serves the untrained Qwen3.5-4B with `dsl/spec.md` in its system prompt.
 
 ---
@@ -110,7 +108,7 @@ Then:
 - Deduplicate by embedding similarity (cosine > 0.9 → drop).
 - Hold out **500 eval prompts**, stratified by category and size. Freeze them and never train on them.
   - **Split (Dec 3, 2026):** `data/eval/prompts200.jsonl` (200) is the **validation** set, used to compare checkpoints between rounds. `data/eval/test300.jsonl` (the other 300) is the **test** set: untouched by training, model selection and judge validation. Run it only for the final evaluation, with both GLM-5.3 Flash and the Qwen3.8-27B referee.
-- Tag each prompt with its taxonomy metadata so you can slice results later ("DPO helped houses but hurt creatures").
+- Tag each prompt with its taxonomy metadata so you can slice results later ("GRPO helped houses but hurt creatures").
 
 **Prompt set v2 (Dec 6, 2026), for the distillation rerun on the new API:** `data/prompts/v2/` has 9,765 train and
 450 eval prompts (train and eval never share a prompt). It mixes six kinds (`prompts/taxonomy.py` `MIX_V2`,
@@ -133,19 +131,18 @@ are still in the repo.
 
 ## 5. Phase 2: cold-start SFT (don't skip this)
 
-DPO only *re-ranks* behavior the model already has. If both candidates crash or are random blobs, the judge's preference carries almost no signal. You need a policy that already produces valid, roughly on-prompt builds most of the time.
+RL only *re-ranks* behavior the model already has. If every sample crashes or is a random blob, the grader's scores carry almost no signal. You need a policy that already produces valid, roughly on-prompt builds most of the time.
 
-> **Rerun needed (Dec 6, 2026):** the zero-shot trial, teacher choice, SFT v1 and DPO results in this section and
-> §8 were all measured on the ten-function DSL. Their programs no longer run under the two-function API (§1) and
-> were removed from `data/` (in git history at `ac23ff3`); the checkpoints (`checkpoints/sft_v1`, `dpo_r3`) write
+> **Rerun needed (Dec 6, 2026):** the zero-shot trial, teacher choice and SFT v1 results in this section were all measured on the ten-function DSL. Their programs no longer run under the two-function API (§1) and
+> were removed from `data/` (in git history at `ac23ff3`); the checkpoints (`checkpoints/sft_v1`) write
 > the old DSL. They stay below as a record of what worked. On the new API: pick the teacher (pilot below), generate
-> SFT data from prompt set v2 (§4), SFT, then one DPO round (§8). Not started yet.
+> SFT data from prompt set v2 (§4), SFT, then GRPO (§8). Not started yet.
 >
 > **Base model on the new API, zero-shot:** the in-game `/build` serves the untrained Qwen3.5-4B with `dsl/spec.md`
 > as its system prompt. Of four small builds tried on Dec 6, 2026, two passed the filters, one came back empty and
 > one had no program that ran (invalid block names and states, a syntax error). Not measured at scale yet.
 
-**Policy / base model (decided): Qwen3.5-4B** (`lmstudio-community/Qwen3.5-4B-MLX-4bit` for zero-shot; full-precision weights for SFT). This one model is post-trained and generates the DPO candidates: it samples the 2 candidate builds per prompt, the judge compares them, and DPO updates it. A large open-weight model is the teacher for cold-start SFT data and judge-validation builds (see §5); it never generates candidates. Chosen over 8B for a faster loop and full fine-tuning on the Mac (~60 GB with Adam); expect it to need DPO more, since 100–200-line spatial programs are hard at this size. Picked over Granite 4.1 3B by a zero-shot run on the 100 trial prompts (below). Scale to ~8B only once the loop works; nothing else changes.
+**Policy / base model (decided): Qwen3.5-4B** (`lmstudio-community/Qwen3.5-4B-MLX-4bit` for zero-shot; full-precision weights for SFT). This one model is post-trained: it samples several builds per prompt, the grader scores them, and GRPO updates it. A large open-weight model is the teacher for cold-start SFT data and judge-validation builds (see §5); it never generates candidates. Chosen over 8B for a faster loop and full fine-tuning on the Mac (~60 GB with Adam); expect it to need RL more, since 100–200-line spatial programs are hard at this size. Picked over Granite 4.1 3B by a zero-shot run on the 100 trial prompts (below). Scale to ~8B only once the loop works; nothing else changes.
 
 **Step 4 result (ten-function DSL; zero-shot, 100 prompts, temp 0.7, min_p 0.05, no thinking):**
 
@@ -194,33 +191,11 @@ Picked Qwen3.5-4B: more programs run, the ones that run resemble the prompt, and
 
 Reasoning-off builds are slightly simpler on some prompts but comparable overall (`render/out/prep_reasoning_low_vs_off.jpg`); over-generating and filtering is far cheaper than paying for reasoning. A smaller teacher doesn't help: DeepSeek Flash already has about the lowest output price on OpenRouter, and the student's ceiling is the teacher's quality. OpenRouter's Batch API (`/api/v1/batches`, ~half price, async) can halve this again.
 
-**Training framework (decided): [Halo](https://github.com/whitecircle/halo)** for SFT and preference training (DPO; SMPO/KTO as alternatives), on rented NVIDIA GPUs via Modal (Halo ships Modal support and Qwen3.5 dense recipes; it does not run on Apple silicon). Candidate sampling can stay on the Mac (mlx-lm on the converted checkpoint) or run on vLLM on the same GPU. This replaces mlx-lm/TRL for training.
+**Training framework (decided): [Halo](https://github.com/whitecircle/halo)** for SFT and post-training, on rented NVIDIA GPUs via Modal (Halo ships Modal support and Qwen3.5 dense recipes; it does not run on Apple silicon). Candidate sampling can stay on the Mac (mlx-lm on the converted checkpoint) or run on vLLM on the same GPU. This replaces mlx-lm/TRL for training.
 
 ---
 
 **SFT v1 result (ten-function DSL, Dec 3, 2026):** 10k DeepSeek programs (reasoning off, $5.29) → 8,238 passed filters → GLM 1–10 scores ($2.08) → top 60% (score ≥ 6) = 4,942 rows. Halo full fine-tune of Qwen3.5-4B, 2 epochs, lr 1e-5, one Modal B200: 15 min of training, loss 0.68 → 0.28, eval loss 0.345. On the 100 eval prompts (temp 0.7, min_p 0.05, no system prompt): **93% executed, 87% passed filters** (untrained: 12% / 6%), ~1.7k tokens per reply. Builds now resemble the prompts and often the teacher's (`render/out/sft_v1_comparison.jpg`). Phase 2 exit criteria met.
-
----
-
-**DPO rounds run before the one-round decision (ten-function DSL, Dec 3, 2026), 200 eval prompts, GLM pairwise both orders:**
-
-| Model | Executed | Passed filters | vs SFT (win rate) | Notes |
-|---|---|---|---|---|
-| SFT v1 | 90% | 84% | — | |
-| DPO r1 (2 cand/prompt, 2,278 pairs, lr 1e-6, β 0.1, +0.5 SFT term) | 91% | 80% | **54%** (60–36 when both valid) | eval reward accuracy ~chance, small real gain |
-| DPO r2 (from r1; best-vs-worst of 4, 2,269 pairs, lr 3e-6) | 70% | 56% | 36% | both log-probs fell ~100 nats; lr too high, broke validity |
-| **DPO r2b** (from r1; same r2 pairs, lr 1e-6, thinking-off template) | 90% | 78% | **56%** (65–27 when both valid); 54% vs r1 | |
-| **DPO r3** (from r2b; best-vs-worst of 4, 1,900 pairs, 40% valid-vs-failed, lr 1e-6) | 91%* | 82%* | **59%** (76–21 when both valid); 55% vs r2b | **best**; eval loss 0.837 → 0.799, eval acc 0.59, margin +0.28 |
-| DPO r4 (from r3; best-vs-worst of 4, 1,602 pairs, 40% valid-vs-failed, pairs dropped when chosen > 1.3x longer, lr 1e-6) | 88%* | 82%* | **45% vs r3** (34–52 when both valid) | regressed; eval loss 0.872 → 0.862, eval acc 0.66, but chosen log-prob slid −577 → −606 nats; replies got shorter (median 5,780 → 5,395 chars) |
-| DPO r4b (from r3; same r4 candidates, no length guard, 1,819 pairs, SFT weight 1.0, lr 1e-6) | 88%* | 77.5%* | **44% vs r3** (35–48 when both valid) | regressed; eval loss 0.963 → 0.990, eval acc 0.61 → 0.55; chosen log-prob held steady but the preference margin barely moved (+0.03); replies longer (median 6,509 chars) |
-
-Round 4 takeaway: two variants both lose to r3 (45%, 44%), so iterative DPO with this judge has plateaued at r3. A length guard costs quality (GLM rewards detail), and a heavier SFT term keeps log-probs steady but stops preference learning. Further gains likely need a better signal (stronger or ensembled judge, more candidates per prompt) rather than more rounds. GLM scores and verdicts are now saved per round (`judgments.json`), so pairs can be rebuilt with new settings for free.
-
-\* with a 6,144-token sampling cap; at 4,096, 19/200 replies were cut off (83% / 74%). Replies grow each round (median 1,681 → 1,871 → 2,358 → 2,491 tokens).
-
-**Final test (300 locked prompts, sampling cap 6,144):** SFT and DPO r3 both execute 90% / pass filters 81%. DPO r3 beats SFT **59% under GLM-5.3 Flash** (97–41 when both valid, 43–43 when only one is valid) and **63% under the independent Qwen3.8-27B referee** (118–40 when both valid), so the gain is not specific to the training judge.
-
-Takeaways: judge agreement rose from 70% to 75% with best-vs-worst of 4; lr 3e-6 full fine-tune is too high for this setup. Halo's DPO rendered prompts with Qwen's default thinking-on generation prompt (`<think>\n`) while sampling uses thinking off; fix before the next round. DPO r3 is the best checkpoint on the ten-function DSL (`checkpoints/dpo_r3` on the Modal volume `textcraft`; public as `tnguyen2002/textcraft-qwen3.5-4b` on Hugging Face, run with the code at `ac23ff3`). Validity drifts down a little each round (84% → 80% → 78% pass), so watch it.
 
 ---
 
@@ -243,7 +218,7 @@ Ask for brief reasoning, then a final `{"winner": "A"|"B"|"tie", "confidence": 1
 ### Bias controls (important)
 - **Position bias:** judge every pair twice with A and B swapped. Keep the pair only if both orders agree. Expect to drop 20–40%.
 - **Ties or low confidence:** drop them.
-- **Size and verbosity bias:** VLMs tend to prefer bigger, busier builds. Monitor mean block count of chosen vs. rejected samples. If chosen builds are consistently larger, add "don't reward size by itself" to the rubric and/or length-normalize (see SimPO / LD-DPO).
+- **Size and verbosity bias:** VLMs tend to prefer bigger, busier builds. Monitor mean block count of chosen vs. rejected samples. If chosen builds are consistently larger, add "don't reward size by itself" to the rubric and/or length-normalize (a length penalty in the reward).
 
 ### Validation without hand-labeling
 No human labels. Instead, build a **judge-validation set of ~1,000–2,000 pairs** (cheap, because it's generated automatically), stratified by category and size, where the correct winner is known from how the pair was made:
@@ -259,7 +234,7 @@ No human labels. Instead, build a **judge-validation set of ~1,000–2,000 pairs
 3. **Size-controlled pairs.** Pair a good build against a degraded version that is *larger* (padded with filler walls or extra blocks). If the judge picks the bigger one, it has size bias.
 4. **Ensemble agreement on real policy pairs.** Run 2–3 different VLM judges (e.g. the open judge plus 1–2 API models) on ~1,000 real candidate pairs. Treat unanimous verdicts as pseudo-gold and measure each judge against them.
 
-**Targets:** ≥90% on medium/severe degradations and prompt-mismatch pairs, clearly above 50% on mild ones, and no size bias on size-controlled pairs. Iterate on the judge prompt, view layout, and renderer until you hit them. **This is the highest-leverage week of the project.** A bad judge means DPO optimizes the wrong thing.
+**Targets:** ≥90% on medium/severe degradations and prompt-mismatch pairs, clearly above 50% on mild ones, and no size bias on size-controlled pairs. Iterate on the judge prompt, view layout, and renderer until you hit them. **This is the highest-leverage week of the project.** A bad judge means RL optimizes the wrong thing.
 
 **Judge test results (data/judge/pairs_v1, 300 pairs, each judged in both orders):**
 
@@ -273,7 +248,7 @@ No human labels. Instead, build a **judge-validation set of ~1,000–2,000 pairs
 
 Position bias was ~50% for all finalists. Full resolution matters: at 1024px judges miss small-scale damage such as flattening (GLM flatten/medium 25% -> 75% at 1536px). Weak spots for every judge: flattened detail (17 pairs; noisy) and mild proportions (likely barely visible).
 
-**Decision:** training judge = GLM-5.3 Flash at 1536px (~$20 per 40k-judgment DPO round); referee = Qwen3.8-27B (different family). The local 9B judge is accurate when consistent but drops too many pairs and fails medium damage, so it isn't used for now.
+**Decision:** training judge = GLM-5.3 Flash at 1536px (~$20 per 40k judgments); referee = Qwen3.8-27B (different family). The local 9B judge is accurate when consistent but drops too many pairs and fails medium damage, so it isn't used for now.
 
 **Known limitation:** without humans, you can't catch biases that *all* the VLM judges share. Mitigate with the programmatic filters (§7), size monitoring, and an auto-generated gallery each round of the top- and bottom-ranked builds. That's for eyeballing for a minute, not labeling.
 
@@ -294,38 +269,16 @@ These also become eval metrics.
 
 ---
 
-## 8. Phase 4: DPO (one round on the SFT model)
+## 8. Phase 4: GRPO
 
-**Decision (Dec 4, 2026): DPO is a single round on top of the SFT warm start, not iterative rounds.** Candidates
-are sampled from the SFT model, judged, and turned into pairs, and the SFT model is trained once on them with
-itself as the frozen reference. Rounds 2–4 below were run before this decision and are kept as a record; they
-cost more and regressed as often as they helped (r2 and both r4 variants lost ground). All rounds so far were on
-the ten-function DSL; on the two-function API (§1) the round runs on the new SFT model once it exists.
+Post-training is GRPO on top of the SFT warm start. For each prompt the policy samples a group of builds; each is
+executed, filtered (§7) and rendered, and the VLM grader (`judge/grade.py`) scores it 0–100 on five equal axes
+(request, structure, detail, interior when it applies, look). Advantages are each build's score relative to
+its group.
 
-```
-prompts = sample fresh train prompts (not used for SFT)
-for each prompt:
-    candidates = sft.sample(prompt, n=2–4, temperature=1.0, min_p=0.05)
-    execute + filter, render
-    winner = judge(A,B) and judge(B,A)   # keep only consistent, non-tie (best vs worst when n > 2)
-pairs  = {(prompt, chosen, rejected)}
-policy = DPO(sft, ref=sft, pairs)
-evaluate on the frozen validation set, then once on the locked test set
-```
-
-**Sampling temperature 1.0–1.5 (decided: high):** the two candidates must differ substantially, or the judge's choice carries little signal and many pairs end up as ties or inconsistent verdicts. Use **min_p** truncation (0.05–0.1) instead of top_p. min_p scales the cutoff to the top token's probability, which keeps code coherent at temperatures where top_p sampling breaks syntax. Sweep temperature ∈ {1.0, 1.2, 1.5} on ~200 prompts and use the highest one that keeps execution rate ≥ ~70%. Track execution rate: a candidate that fails the filters (§7) simply loses its pair, and pairs where both fail are dropped. If execution rate drops, raise min_p before lowering temperature.
-
-**Why on-policy:** pairs sampled from the SFT policy itself are far more informative than an offline dataset from another model. Iterating (re-sampling from each new policy) was tried for four rounds and plateaued at r3; one round keeps the cost and the risk of validity drift down.
-
-**Upgrade once it works:** sample **n=4–8** per prompt instead of 2, and pair best vs. worst (via a pairwise tournament or the judge's absolute score). This gives much stronger signal per prompt at the same training cost.
-
-**DPO settings (starting point, TRL `DPOTrainer`):**
-- β = 0.1 (try 0.05–0.3). LR 5e-7 (full) or 5e-6 (LoRA). 1 epoch. Batch size 64–128.
-- Reference model = the SFT model (frozen copy).
-- Add a small SFT/NLL term on the chosen response (RPO-style, α≈0.2). This helps stop DPO from pushing down the likelihood of *both* responses, which often breaks code validity.
-- Monitor: reward margin, chosen/rejected log-probs, **execution success rate** (if it drops, β is too low or LR is too high), and mean block count (size hacking).
-
-**Later alternatives:** if DPO plateaus, switch to **GRPO** with judge-derived rewards (e.g. win rate against a fixed anchor build, or an absolute judge score) plus filter penalties. It's more compute-heavy but fully online.
+- Monitor execution success rate, reply length (truncation at the sampling cap) and mean block count (size
+  hacking), alongside the mean reward.
+- Keep a KL pull toward the SFT model, and evaluate on the frozen validation set with the same grader.
 
 ---
 
@@ -348,11 +301,11 @@ Slice everything by taxonomy category and size.
 ## 10. Compute estimate (adjust once you share your hardware)
 
 Assuming 8× H100/A100-80GB:
-- **Policy (Qwen3.5-4B):** SFT takes about 1 h. The DPO run about 1–2 h with full fine-tune and ZeRO-3, or less with LoRA.
+- **Policy (Qwen3.5-4B):** SFT takes about 1 h. A GRPO run takes longer: sampling and grading dominate.
 - **Sampling:** 20k prompts × 2 samples with vLLM takes minutes.
-- **Judge (72B VLM, vLLM, 4 GPUs):** about 40k judgments for the DPO round (two orders) at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
+- **Judge (72B VLM, vLLM, 4 GPUs):** about 40k gradings per run at roughly 1–2 s amortized each with batching, so about 1–3 h. This is usually the bottleneck. Scale by running more judge replicas.
 - **Rendering:** negligible if GPU-batched.
-- The DPO round (sample → render → judge → train → eval) fits comfortably in about half a day.
+- A GRPO run (sample → render → grade → train → eval) fits in about a day.
 
 Scaling to 14B–32B policy is straightforward once the loop is stable.
 
@@ -369,9 +322,9 @@ textcraft/
   judge/          # pairwise + absolute judge prompts, bias controls, validation-set generator (degradations, mismatches)
   filters/        # floating/blob/size checks
   data/           # generated programs, pairs (jsonl), renders
-  train/          # sft.py, dpo.py (TRL + accelerate/deepspeed configs)
+  train/          # sft.py, grpo.py (TRL + accelerate/deepspeed configs)
   eval/           # eval harness, win-rate reports
-  scripts/        # run_round.sh orchestrating one DPO round
+  scripts/        # run_grpo.sh orchestrating one GRPO run
 ```
 
 ---
@@ -386,33 +339,33 @@ The dev machine (M5 Max, 128 GB unified memory) can run the whole loop at small 
 | Candidate sampling | `mlx-lm` generate | the Qwen3.5-4B policy samples 2 candidates per prompt; batched |
 | Rendering | `render/viewer/render.js` | already local |
 | Judge | `mlx-vlm`, ~7B Qwen-VL / Gemma class, 4- or 8-bit | same model as the small-judge test |
-| DPO | `mlx-lm-lora` (community; DPO/ORPO/GRPO) or TRL on MPS as fallback | confirm which works before committing |
+| GRPO | `mlx-lm-lora` (community; GRPO) or TRL on MPS as fallback | confirm which works before committing |
 
 Scope:
 1. 1–2k Claude-written SFT programs (run a 100-item trial first and report measured cost per 1k before the full run).
 2. SFT the Qwen3.5-4B policy (full fine-tune or LoRA); check the Phase 2 exit criteria on a subset of eval prompts.
-3. 1–2 DPO rounds on ~1k prompts × 2 samples, judged by the local VLM in both orders.
+3. A short GRPO run on ~1k prompts, graded by the local VLM.
 4. Success = execution rate holds and win rate over SFT > 50% under a *different* judge.
 
-Keep data formats backend-neutral (chat-format SFT JSONL; `{prompt, chosen, rejected}` DPO JSONL) and hide the trainer/sampler behind a thin interface (MLX locally, TRL + vLLM on CUDA), so moving to GPUs is a config change. MLX LoRA adapters can be fused and exported to Hugging Face format.
+Keep data formats backend-neutral (chat-format SFT JSONL; prompt JSONL for GRPO) and hide the trainer/sampler behind a thin interface (MLX locally, TRL + vLLM on CUDA), so moving to GPUs is a config change. MLX LoRA adapters can be fused and exported to Hugging Face format.
 
 ## 12. Milestones
 
 1. **Week 1:** DSL, executor, renderer, `.schem` export. Generate ~10 example programs with a frontier LLM and render them.
 2. **Week 2:** prompt generation, frontier-LLM SFT data, judge harness, auto-generated judge-validation set (~1–2k pairs), judge tuning.
 3. **Week 3:** SFT Qwen3.5-4B and hit the Phase 2 exit criteria.
-4. **Week 4:** the DPO round end to end. Confirm win rate over SFT exceeds 50% with the held-out judge.
-5. **Weeks 5–6:** n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size (each a single DPO round on the SFT model).
+4. **Week 4:** GRPO end to end. Confirm the grader's score rises over SFT, checked with the held-out judge.
+5. **Weeks 5–6:** n>2 sampling, β/size-bias tuning, ensemble-judge eval, scale model size .
 
 Weeks 1–4 were done on the ten-function DSL. **Next, on the two-function API (§1):** choose the teacher (§5 pilot),
-generate and filter SFT data from prompt set v2, SFT Qwen3.5-4B to the Phase 2 exit criteria, then the DPO round
+generate and filter SFT data from prompt set v2, SFT Qwen3.5-4B to the Phase 2 exit criteria, then GRPO
 and the final test with both judges.
 
 ## 13. Biggest risks
 
 - **Judge quality** is the ceiling of the whole system. Spend the time on judge validation; with no human labels, biases shared by all VLM judges are the main blind spot.
 - **Reward hacking:** size inflation, decorative noise that VLMs like. Mitigate with filters, monitoring, and a held-out judge.
-- **Code validity collapse during DPO:** mitigate with the NLL term, conservative LR, and tracking execution rate.
+- **Code validity collapse during RL:** mitigate with a KL term, a conservative LR, and tracking execution rate.
 - **Longer programs on the two-function API:** with no shape helpers, roofs, walls and curves are loops, and
   xlarge builds use a 128³ grid. Watch reply length against the 6,144-token sampling cap (replies were cut off at
   4,096 on the old DSL) and the 16,384-token context of the serving model.

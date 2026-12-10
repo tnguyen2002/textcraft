@@ -12,10 +12,10 @@ would insert its own long default. Each row also gets "system" (the system promp
 The checkpoint is a directory on the Modal volume `textcraft` (e.g. checkpoints/sft_v1), or a hub id.
 
 Usage:
-    modal run training/modal_sample.py --model checkpoints/sft_v1 --prompts data/dpo/r1_prompts.jsonl \\
-        --out data/dpo/r1_samples.jsonl --n 2 --temp 1.0 --min-p 0.05
+    modal run training/modal_sample.py --model checkpoints/sft_v1 --prompts data/eval/prompts200.jsonl \\
+        --out data/eval/sft_v1_samples.jsonl --n 2 --temp 1.0 --min-p 0.05
     modal run training/modal_sample.py --model checkpoints/sft_v3_ministral8b --student-system \
-        --prompts data/dpo/m1/prompts.jsonl --out data/dpo/m1/samples.jsonl --n 4 --max-tokens 8192
+        --prompts data/eval/xlarge_val/prompts.jsonl --out data/eval/xlarge_val/samples.jsonl --n 4 --max-tokens 8192
 """
 
 from __future__ import annotations

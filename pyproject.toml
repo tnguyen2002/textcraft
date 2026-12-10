@@ -1,7 +1,7 @@
 [project]
 name = "textcraft"
 version = "0.1.0"
-description = "Text-to-Minecraft structure generation, post-trained with VLM-judged preferences"
+description = "Text-to-Minecraft structure generation, post-trained with GRPO on a VLM grader"
 requires-python = ">=3.10"
 dependencies = [
     "anthropic",

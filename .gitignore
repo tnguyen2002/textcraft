@@ -20,7 +20,6 @@ render/out/
 data/programs/sft_v1.jsonl
 data/programs/*_builds/sft_*
 data/programs/sft_v1_builds/
-data/dpo/*/builds/
 data/sft/*/modal.log
 
 # programs the build server wrote for /build (mc/server.py)
