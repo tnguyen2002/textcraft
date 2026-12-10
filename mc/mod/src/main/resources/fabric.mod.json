@@ -7,7 +7,10 @@
   "authors": ["textcraft"],
   "license": "MIT",
   "environment": "*",
-  "entrypoints": { "main": ["dev.textcraft.build.TextcraftBuild"] },
+  "entrypoints": {
+    "main": ["dev.textcraft.build.TextcraftBuild"],
+    "client": ["dev.textcraft.build.client.TextcraftClient"]
+  },
   "depends": {
     "fabricloader": ">=0.15.0",
     "minecraft": "~1.20.1",

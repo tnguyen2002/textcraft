@@ -14,7 +14,9 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
@@ -24,6 +26,7 @@ import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.NbtFloat;
 import net.minecraft.nbt.NbtList;
 import net.minecraft.nbt.StringNbtReader;
+import net.minecraft.network.PacketByteBuf;
 import net.minecraft.registry.Registries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.command.CommandManager;
@@ -65,9 +68,12 @@ import java.util.stream.Stream;
  * blocks on every axis, the only size the student is trained on) and places it
  * in front of the player, facing them. By default blocks appear while the model is still writing the program
  * (/build/stream). /build undo takes back the last build, or stops and takes back one in progress.
- * /build batch <count> ...: the same request built `count` times at once, side by side in a row in front of the
- * player, left to right, so several of the model's completions can be compared. Each is a build of its own for
- * /build undo; a prompt rewrite is made once and shared by all of them.
+ * /build batch <count> ...: the same request built `count` times at once, so several of the model's completions
+ * can be compared. With the mod on the player's client too (singleplayer), the candidates are not placed: each is
+ * shown as a hologram where the build would stand, one at a time; ←/→ switch between them, Enter places the one
+ * shown (/build pick <n> does the same) and Backspace discards them all (/build discard). Without the mod on the
+ * client they are placed side by side in a row, left to right, each a build of its own for /build undo. A prompt
+ * rewrite is made once and shared by all of them.
  * /refine [teacher] <description>: asks for a change to the player's last build. The model is given the program
  * behind it and writes code that runs after it; only the blocks that change are placed, as a step of its own
  * for /build undo. It can be used again and again on the same build.
@@ -121,6 +127,11 @@ public class TextcraftBuild implements ModInitializer {
         final Map<String, BlockState> states = new HashMap<>();
         int[] box; // cleared region so far: minX, maxX, minY, maxY, minZ, maxZ (world coordinates)
         int unknown;
+        // a hologram candidate of /build batch: its blocks are only collected (and sent to the player's client)
+        // until the player picks it; `reply` keeps the final event for placing it then
+        boolean holo;
+        JsonObject reply;
+        byte status = HoloNet.WRITING;
 
         Request(UUID id, String prompt, String size, String model, ServerWorld world, BlockPos pos, Direction facing,
                 Built base, int slot, int of) {
@@ -150,6 +161,8 @@ public class TextcraftBuild implements ModInitializer {
     private static final Map<UUID, Request> pending = new HashMap<>(); // by Request.key
     private static final List<PlaceJob> jobs = new ArrayList<>();
     private static final Map<UUID, Deque<PlaceJob>> history = new HashMap<>();
+    /** /build batch candidates shown as holograms, by player, in slot order. */
+    private static final Map<UUID, List<Request>> holos = new HashMap<>();
 
     @Override
     public void onInitialize() {
@@ -162,12 +175,32 @@ public class TextcraftBuild implements ModInitializer {
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             if (config.prewarmOnJoin) warm(server, handler.player.getUuid(), false);
         });
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> discardHolos(handler.player.getUuid(), false));
+        ServerPlayNetworking.registerGlobalReceiver(HoloNet.ACTION, (server, player, handler, buf, sender) -> {
+            byte op = buf.readByte();
+            int slot = op == HoloNet.PLACE ? buf.readVarInt() : -1;
+            server.execute(() -> {
+                if (op == HoloNet.PLACE) pick(server, player, slot);
+                else if (discardHolos(player.getUuid(), true)) tell(player, Text.literal("Candidates discarded.").formatted(Formatting.GRAY));
+            });
+        });
         LOG.info("textcraft-build: server {} (stream={})", config.serverUrl, config.stream);
     }
 
     private static void register(CommandDispatcher<ServerCommandSource> d) {
         var root = CommandManager.literal("build").requires(s -> s.hasPermissionLevel(2));
         root.then(CommandManager.literal("undo").executes(TextcraftBuild::undo));
+        // /build pick <n>, /build discard: what Enter and Backspace do for /build batch holograms
+        root.then(CommandManager.literal("pick").then(CommandManager.argument("n", IntegerArgumentType.integer(1, MAX_BATCH))
+                .executes(c -> pick(c.getSource().getServer(), c.getSource().getPlayerOrThrow(), IntegerArgumentType.getInteger(c, "n") - 1))));
+        root.then(CommandManager.literal("discard").executes(c -> {
+            if (discardHolos(c.getSource().getPlayerOrThrow().getUuid(), true)) {
+                c.getSource().sendFeedback(() -> Text.literal("Candidates discarded.").formatted(Formatting.GRAY), false);
+                return 1;
+            }
+            c.getSource().sendError(Text.literal("No candidates to discard."));
+            return 0;
+        }));
         root.then(CommandManager.literal("gpu")
                 .then(CommandManager.literal("on").executes(c -> gpu(c, true)))
                 .then(CommandManager.literal("off").executes(c -> gpu(c, false))));
@@ -370,8 +403,12 @@ public class TextcraftBuild implements ModInitializer {
         }
         final String prompt_ = prompt, model_ = model;
         final boolean animate_ = animate;
+        // a batch is shown as holograms when the player's client has the mod to draw them
+        final boolean holo = count > 1 && ServerPlayNetworking.canSend(player, HoloNet.HOLO);
+        if (discardHolos(player.getUuid(), true))
+            src.sendFeedback(() -> Text.literal("The earlier candidates were discarded.").formatted(Formatting.GRAY), false);
         src.sendFeedback(() -> Text.literal("Generating " + (count > 1
-                        ? count + (animate_ ? " animated " : " ") + size + " builds side by side"
+                        ? count + (animate_ ? " animated " : " ") + size + (holo ? " candidates as holograms" : " builds side by side")
                         : (animate_ ? "an animated " : "a ") + size + " build")
                         + (model_.isEmpty() ? "" : " with the " + model_ + " model")
                         + (improve ? ", improving the prompt first" : "")
@@ -384,9 +421,21 @@ public class TextcraftBuild implements ModInitializer {
         int edge = SIZE_EDGE;
         int pitch = edge + Math.max(4, edge / 4); // a batch stands in a row across the player's view, centred
         String share = UUID.randomUUID().toString();
+        List<Request> cands = new ArrayList<>();
+        if (holo) {
+            holos.put(player.getUuid(), cands);
+            PacketByteBuf buf = PacketByteBufs.create();
+            buf.writeByte(HoloNet.BEGIN);
+            buf.writeVarInt(count);
+            buf.writeString(prompt);
+            ServerPlayNetworking.send(player, HoloNet.HOLO, buf);
+        }
         for (int slot = 0; slot < count; slot++) {
-            BlockPos pos = player.getBlockPos().offset(right, Math.round((slot - (count - 1) / 2f) * pitch));
+            // holograms all stand where a single build would; placed builds stand side by side
+            BlockPos pos = holo ? player.getBlockPos() : player.getBlockPos().offset(right, Math.round((slot - (count - 1) / 2f) * pitch));
             Request r = new Request(player.getUuid(), prompt, size, model, src.getWorld(), pos, facing, null, slot, count);
+            r.holo = holo;
+            if (holo) cands.add(r);
             pending.put(r.key, r);
             JsonObject body = new JsonObject();
             body.addProperty("prompt", prompt);
@@ -514,6 +563,7 @@ public class TextcraftBuild implements ModInitializer {
                     r.oz = r.pos.getZ() + r.facing.getOffsetZ() * reach - c[1];
                     r.oy = r.pos.getY();
                 }
+                if (r.holo) return; // a hologram places nothing until it is picked
                 r.job = new PlaceJob(r.world, r.id, r.label, new ArrayList<>(), true);
                 r.job.setOpen(true);
                 jobs.add(r.job);
@@ -534,6 +584,10 @@ public class TextcraftBuild implements ModInitializer {
                 }
                 pending.remove(r.key);
                 applyDiff(r, ev);
+                if (r.holo) {
+                    holoFinished(server, r, ev);
+                    return;
+                }
                 animate(server, server.getPlayerManager().getPlayer(r.id), r, r.job, ev);
                 spawnEntities(server.getPlayerManager().getPlayer(r.id), r, r.job, ev);
                 finished(server.getPlayerManager().getPlayer(r.id), r, ev);
@@ -544,6 +598,10 @@ public class TextcraftBuild implements ModInitializer {
 
     /** Queue one diff: removals, then clearing any newly covered part of the bounding box, then new blocks. */
     private static void applyDiff(Request r, JsonObject ev) {
+        if (r.holo) {
+            holoDiff(r, ev);
+            return;
+        }
         if (r.job == null) return;
         BlockState air = Blocks.AIR.getDefaultState();
         if (ev.has("remove")) {
@@ -601,6 +659,7 @@ public class TextcraftBuild implements ModInitializer {
         if (pending.get(r.key) != r) return;
         Throwable cause = err.getCause() != null ? err.getCause() : err;
         pending.remove(r.key);
+        if (r.holo) holoStatus(server.getPlayerManager().getPlayer(r.id), r, HoloNet.FAILED, "build server unreachable");
         tell(server.getPlayerManager().getPlayer(r.id), Text.literal("Build server unreachable at " + config.serverUrl
                 + " (" + cause.getClass().getSimpleName() + "). Is `uv run python -m mc.server` running?").formatted(Formatting.RED));
     }
@@ -609,6 +668,7 @@ public class TextcraftBuild implements ModInitializer {
     private static void fail(MinecraftServer server, Request r, String err) {
         pending.remove(r.key);
         r.cancelled = true;
+        if (r.holo) holoStatus(server.getPlayerManager().getPlayer(r.id), r, HoloNet.FAILED, "failed: " + err);
         if (r.job != null) {
             jobs.remove(r.job);
             jobs.add(r.job.undoJob());
@@ -799,6 +859,7 @@ public class TextcraftBuild implements ModInitializer {
         if (!resp.has("ok") || !resp.get("ok").getAsBoolean()) {
             String err = resp.has("error") ? resp.get("error").getAsString() : "unknown error";
             tell(player, Text.literal(tag(r) + "Generation failed: " + err + ". Try again or rephrase.").formatted(Formatting.RED));
+            if (r.holo) holoStatus(player, r, HoloNet.FAILED, "failed: " + err);
             return;
         }
         JsonArray pal = resp.getAsJsonArray("palette");
@@ -812,7 +873,8 @@ public class TextcraftBuild implements ModInitializer {
         JsonArray blocks = resp.getAsJsonArray("blocks");
         int n = blocks.size();
         if (n == 0) {
-            tell(player, Text.literal("The model returned an empty build.").formatted(Formatting.RED));
+            tell(player, Text.literal(tag(r) + "The model returned an empty build.").formatted(Formatting.RED));
+            if (r.holo) holoStatus(player, r, HoloNet.FAILED, "empty build");
             return;
         }
         int[][] rel = new int[n][4];
@@ -849,6 +911,15 @@ public class TextcraftBuild implements ModInitializer {
             build.add(new PlaceJob.Op(pos, s, null));
         }
         build.sort((a, b) -> Integer.compare(a.pos().getY(), b.pos().getY())); // bottom up
+        r.ox = ox; r.oy = oy; r.oz = oz;
+        r.box = new int[]{ox + minX, ox + maxX, oy, oy + maxY, oz + minZ, oz + maxZ};
+        if (r.holo) { // collect it as a hologram; it is placed if the player picks it
+            for (PlaceJob.Op op : build) r.desired.put(op.pos(), op.state());
+            holoSend(player, r, List.of(), new ArrayList<>(r.desired.keySet()));
+            if (resp.has("references") && r.slot == 0) tellReferences(player, resp.getAsJsonArray("references"));
+            holoFinished(player.getServer(), r, resp);
+            return;
+        }
         if (config.clearArea) { // empty the bounding box first, top down, so terrain doesn't fill the rooms
             for (int y = oy + maxY; y >= oy; y--)
                 for (int x = ox + minX; x <= ox + maxX; x++)
@@ -860,8 +931,6 @@ public class TextcraftBuild implements ModInitializer {
         }
         ops.addAll(build);
         PlaceJob job = new PlaceJob(r.world, r.id, r.label, ops, true);
-        r.ox = ox; r.oy = oy; r.oz = oz;
-        r.box = new int[]{ox + minX, ox + maxX, oy, oy + maxY, oz + minZ, oz + maxZ};
         animate(player.getServer(), player, r, job, resp);
         spawnEntities(player, r, job, resp);
         if (resp.has("program")) {
@@ -900,11 +969,169 @@ public class TextcraftBuild implements ModInitializer {
         return prop.parse(value).map(v -> s.with(prop, v)).orElse(s);
     }
 
+    // ---- /build batch holograms ----------------------------------------------------------------------------
+
+    /** A streamed diff for a hologram candidate: keep its blocks (no world change) and send the change to the client. */
+    private static void holoDiff(Request r, JsonObject ev) {
+        List<BlockPos> removed = new ArrayList<>(), set = new ArrayList<>();
+        if (ev.has("remove"))
+            for (JsonElement e : ev.getAsJsonArray("remove")) {
+                BlockPos p = worldPos(r, e.getAsJsonArray());
+                if (r.desired.remove(p) != null) removed.add(p);
+            }
+        if (ev.has("set")) {
+            BlockState air = Blocks.AIR.getDefaultState();
+            int[] box = r.box;
+            for (JsonElement e : ev.getAsJsonArray("set")) {
+                JsonArray b = e.getAsJsonArray();
+                BlockState st = r.states.computeIfAbsent(b.get(3).getAsString(), k -> {
+                    BlockState parsed = parseState(k);
+                    if (parsed == null) r.unknown++;
+                    return parsed == null ? air : parsed.rotate(r.rot);
+                });
+                if (st.isAir()) continue;
+                BlockPos p = worldPos(r, b);
+                r.desired.put(p, st);
+                set.add(p);
+                if (box == null) box = new int[]{p.getX(), p.getX(), r.oy, p.getY(), p.getZ(), p.getZ()};
+                box[0] = Math.min(box[0], p.getX()); box[1] = Math.max(box[1], p.getX());
+                box[3] = Math.max(box[3], p.getY());
+                box[4] = Math.min(box[4], p.getZ()); box[5] = Math.max(box[5], p.getZ());
+            }
+            r.box = box;
+        }
+        if (!removed.isEmpty() || !set.isEmpty()) holoSend(playerOf(r), r, removed, set);
+    }
+
+    private static ServerPlayerEntity playerOf(Request r) {
+        return r.world.getServer().getPlayerManager().getPlayer(r.id);
+    }
+
+    /** Send one candidate's removed and set blocks (states from r.desired) in packets of at most MAX_PER_PACKET. */
+    private static void holoSend(ServerPlayerEntity pl, Request r, List<BlockPos> removed, List<BlockPos> set) {
+        if (pl == null || holos.get(r.id) == null || !holos.get(r.id).contains(r)) return;
+        int ri = 0, si = 0;
+        do {
+            int nr = Math.min(removed.size() - ri, HoloNet.MAX_PER_PACKET);
+            int ns = Math.min(set.size() - si, HoloNet.MAX_PER_PACKET - nr);
+            PacketByteBuf buf = PacketByteBufs.create();
+            buf.writeByte(HoloNet.DIFF);
+            buf.writeVarInt(r.slot);
+            buf.writeVarInt(nr);
+            for (int i = 0; i < nr; i++) buf.writeLong(removed.get(ri++).asLong());
+            buf.writeVarInt(ns);
+            for (int i = 0; i < ns; i++) {
+                BlockPos p = set.get(si++);
+                buf.writeLong(p.asLong());
+                buf.writeVarInt(Block.getRawIdFromState(r.desired.getOrDefault(p, Blocks.AIR.getDefaultState())));
+            }
+            ServerPlayNetworking.send(pl, HoloNet.HOLO, buf);
+        } while (ri < removed.size() || si < set.size());
+    }
+
+    private static void holoStatus(ServerPlayerEntity pl, Request r, byte status, String note) {
+        r.status = status;
+        if (pl == null || holos.get(r.id) == null || !holos.get(r.id).contains(r)) return;
+        PacketByteBuf buf = PacketByteBufs.create();
+        buf.writeByte(HoloNet.STATUS);
+        buf.writeVarInt(r.slot);
+        buf.writeByte(status);
+        buf.writeString(note);
+        ServerPlayNetworking.send(pl, HoloNet.HOLO, buf);
+    }
+
+    /** A hologram candidate is complete: keep its reply for placing it, and say so. */
+    private static void holoFinished(MinecraftServer server, Request r, JsonObject reply) {
+        r.reply = reply;
+        ServerPlayerEntity pl = server.getPlayerManager().getPlayer(r.id);
+        JsonObject info = reply.has("info") ? reply.getAsJsonObject("info") : new JsonObject();
+        StringBuilder note = new StringBuilder(String.format(Locale.ROOT, "%,d blocks", r.desired.size()));
+        if (info.has("bbox")) {
+            JsonArray bb = info.getAsJsonArray("bbox");
+            note.append(" (").append(bb.get(0)).append("×").append(bb.get(1)).append("×").append(bb.get(2)).append(")");
+        }
+        if (reply.has("entities") && !reply.getAsJsonArray("entities").isEmpty())
+            note.append(", ").append(reply.getAsJsonArray("entities").size()).append(" figures");
+        holoStatus(pl, r, HoloNet.DONE, note.toString());
+        List<Request> cands = holos.get(r.id);
+        if (cands != null && cands.stream().allMatch(q -> q.status != HoloNet.WRITING))
+            tell(pl, Text.literal("All candidates are ready: ←/→ to switch, Enter to place one (or /build pick <n>), "
+                    + "Backspace to discard them (or /build discard).").formatted(Formatting.AQUA));
+    }
+
+    /** Place hologram candidate `slot` as a real build (a job of its own for /build undo) and drop the others. */
+    private static int pick(MinecraftServer server, ServerPlayerEntity pl, int slot) {
+        List<Request> cands = holos.get(pl.getUuid());
+        if (cands == null) {
+            tell(pl, Text.literal("No candidates to pick from: /build batch <count> <description> makes some.").formatted(Formatting.RED));
+            return 0;
+        }
+        if (slot < 0 || slot >= cands.size()) {
+            tell(pl, Text.literal("There are only " + cands.size() + " candidates.").formatted(Formatting.RED));
+            return 0;
+        }
+        Request r = cands.get(slot);
+        if (r.status != HoloNet.DONE || r.reply == null) {
+            tell(pl, Text.literal("Candidate " + (slot + 1) + (r.status == HoloNet.FAILED ? " failed; pick another."
+                    : " is still being written; wait for it.")).formatted(Formatting.YELLOW));
+            return 0;
+        }
+        discardHolos(pl.getUuid(), true);
+        BlockState air = Blocks.AIR.getDefaultState();
+        List<PlaceJob.Op> ops = new ArrayList<>();
+        if (config.clearArea && r.box != null) // terrain inside the build's box gives way, top down
+            for (int y = r.box[3]; y >= r.box[2]; y--)
+                for (int x = r.box[0]; x <= r.box[1]; x++)
+                    for (int z = r.box[4]; z <= r.box[5]; z++) {
+                        BlockPos p = new BlockPos(x, y, z);
+                        if (!r.desired.containsKey(p) && !r.world.getBlockState(p).isAir()) ops.add(new PlaceJob.Op(p, air, null));
+                    }
+        List<PlaceJob.Op> build = new ArrayList<>();
+        r.desired.forEach((p, st) -> build.add(new PlaceJob.Op(p, st, null)));
+        build.sort((a, b) -> Integer.compare(a.pos().getY(), b.pos().getY())); // bottom up
+        ops.addAll(build);
+        PlaceJob job = new PlaceJob(r.world, r.id, r.label, ops, true);
+        r.job = job;
+        animate(server, pl, r, job, r.reply);
+        spawnEntities(pl, r, job, r.reply);
+        if (r.reply.has("program"))
+            job.built = new Built(r.prompt, r.size, r.model, r.reply.get("program").getAsString(), r.ox, r.oy, r.oz,
+                    r.facing, r.desired, r.box);
+        jobs.add(job);
+        tell(pl, Text.literal("Placing candidate " + (slot + 1) + "/" + cands.size() + ": ").formatted(Formatting.GRAY)
+                .append(summary(r.reply.has("info") ? r.reply.getAsJsonObject("info") : new JsonObject(), r.desired.size(), false)));
+        if (r.unknown > 0) tell(pl, Text.literal(r.unknown + " unknown block type(s) skipped.").formatted(Formatting.YELLOW));
+        return 1;
+    }
+
+    /** Drop a player's holograms (stopping candidates still being written). False if there were none. */
+    private static boolean discardHolos(UUID player, boolean tellClient) {
+        List<Request> cands = holos.remove(player);
+        if (cands == null) return false;
+        for (Request r : cands) {
+            if (pending.remove(r.key) == null) continue;
+            r.cancelled = true;
+            Stream<String> lines = r.lines;
+            if (lines != null) lines.close();
+        }
+        ServerPlayerEntity pl = tellClient && !cands.isEmpty() ? playerOf(cands.get(0)) : null;
+        if (pl != null) {
+            PacketByteBuf buf = PacketByteBufs.create();
+            buf.writeByte(HoloNet.END);
+            ServerPlayNetworking.send(pl, HoloNet.HOLO, buf);
+        }
+        return true;
+    }
+
     // ---- undo ----------------------------------------------------------------------------------------------
 
     private static int undo(CommandContext<ServerCommandSource> c) throws CommandSyntaxException {
         ServerPlayerEntity player = c.getSource().getPlayerOrThrow();
         UUID id = player.getUuid();
+        if (discardHolos(id, true)) { // undo with candidates on show: discard them (stopping any still being written)
+            c.getSource().sendFeedback(() -> Text.literal("Candidates discarded.").formatted(Formatting.GRAY), false);
+            return 1;
+        }
         List<Request> mine = pending.values().stream().filter(q -> q.id.equals(id)).toList();
         if (!mine.isEmpty()) { // builds still being generated (all of a batch): stop them, and take back whatever was streamed in
             for (Request r : mine) {

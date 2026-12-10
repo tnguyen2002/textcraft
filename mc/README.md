@@ -107,12 +107,24 @@ the build server running:
 /build animate a lighthouse with a sweeping beam
 /refine add a chimney and swap the roof for dark oak   # change your last build
 /refine teacher make the windows taller                # the change written by Claude
+/build batch 4 a japanese tea house                   # 4 candidates as holograms: ←/→ switch, Enter places, Backspace discards
+/build pick 2      # or place candidate 2 by command; /build discard drops them
 /build undo
 /build warm
 /build gpu on      # no cold starts until /build gpu off (~$4.29/hour)
 /build gpu off
 ```
 
+- **Batch holograms**: `/build batch <count> ...` writes `count` candidates of the request at once (the
+  streams run side by side). With the mod also on your client (singleplayer, or the mod installed client-side),
+  nothing is placed yet: the candidate you are looking at is drawn as a see-through, cyan-tinted hologram where
+  the build would stand, growing as its program streams in, and the top of the screen says which candidate it
+  is, how far along it is and which keys do what. ← / → switch candidate, Enter places the one shown (terrain
+  cleared, figures spawned, a build of its own for `/build undo` and `/refine`), Backspace discards them all;
+  `/build pick <n>` and `/build discard` do the same by command, and `/build undo` also discards. The keys can
+  be rebound under Options → Controls → Textcraft. Holograms leave out water and blocks without a block model
+  (chests, signs, beds' block entities) and show no figures; those appear once a candidate is placed. Without
+  the mod on the client, the candidates are placed side by side in a row instead, as before.
 - Size: every build is `xlarge` (up to 128 blocks on every axis), the only size the student is trained on, so
   the command takes no size. The program runs on a 128×128×128 grid and the request says so.
 - Reference pictures: `refs` (or `teacher refs`; also with `batch`; only Claude is shown
