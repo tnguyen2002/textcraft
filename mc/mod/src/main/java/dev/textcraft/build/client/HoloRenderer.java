@@ -13,6 +13,8 @@ import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.render.GameRenderer;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.WorldRenderer;
 import net.minecraft.client.render.VertexFormat;
 import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.render.block.BlockRenderManager;
@@ -31,8 +33,9 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Draws a /build batch candidate as a hologram: its blocks' own models and textures, tinted cyan, see-through,
- * fully lit and gently pulsing, standing where the build would be placed. Each candidate's mesh is built once into
+ * Draws a /build batch candidate as a ghost build, like a schematic preview: its blocks' own models, textures and
+ * colours, see-through and evenly lit, standing where the build would be placed, inside a thin outline of its
+ * bounding box. Each candidate's mesh is built once into
  * a vertex buffer (again at most once a second while it is still streaming in), with faces between two of its own
  * blocks left out, so even large builds draw cheaply.
  */
@@ -49,6 +52,7 @@ final class HoloRenderer {
         long lastBuild;
         VertexBuffer mesh;
         BlockPos anchor = BlockPos.ORIGIN; // the mesh's vertices are relative to this, for float precision
+        int[] box; // the blocks' bounding box relative to the anchor: minX, minY, minZ, maxX, maxY, maxZ
 
         void close() {
             if (mesh != null) mesh.close();
@@ -85,14 +89,17 @@ final class HoloRenderer {
         m.translate(c.anchor.getX() - cam.x, c.anchor.getY() - cam.y, c.anchor.getZ() - cam.z);
         RenderLayer layer = RenderLayer.getTranslucent();
         layer.startDrawing();
-        RenderSystem.depthMask(false); // see-through: the hologram's far side shows through its near side
-        float pulse = 0.78f + 0.22f * (float) Math.sin(now / 350.0);
-        RenderSystem.setShaderColor(1f, 1f, 1f, pulse);
+        RenderSystem.depthMask(false); // see-through: the ghost's far side shows through its near side
         c.mesh.bind();
         c.mesh.draw(m.peek().getPositionMatrix(), ctx.projectionMatrix(), GameRenderer.getRenderTypeTranslucentProgram());
         VertexBuffer.unbind();
-        RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
         layer.endDrawing(); // restores the depth mask
+        if (c.box != null) { // the outline of the space the build will take
+            VertexConsumerProvider.Immediate lines = MinecraftClient.getInstance().getBufferBuilders().getEntityVertexConsumers();
+            WorldRenderer.drawBox(m, lines.getBuffer(RenderLayer.getLines()), c.box[0], c.box[1], c.box[2],
+                    c.box[3] + 1, c.box[4] + 1, c.box[5] + 1, 0.55f, 0.8f, 1f, 0.9f);
+            lines.draw(RenderLayer.getLines());
+        }
         m.pop();
     }
 
@@ -105,6 +112,13 @@ final class HoloRenderer {
             return;
         }
         c.anchor = c.blocks.keySet().iterator().next();
+        int[] box = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+        for (BlockPos p : c.blocks.keySet()) {
+            int x = p.getX() - c.anchor.getX(), y = p.getY() - c.anchor.getY(), z = p.getZ() - c.anchor.getZ();
+            box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.min(box[2], z);
+            box[3] = Math.max(box[3], x); box[4] = Math.max(box[4], y); box[5] = Math.max(box[5], z);
+        }
+        c.box = box;
         View view = new View(c.blocks, mc.world);
         BlockRenderManager blocks = mc.getBlockRenderManager();
         Tint out = new Tint(BUILDER);
@@ -147,9 +161,9 @@ final class HoloRenderer {
         @Override public int getBottomY() { return world.getBottomY(); }
     }
 
-    /** Passes vertices on with the colour pulled toward cyan, made translucent, and fully lit. */
+    /** Passes vertices on with their true colours (and the model's face shading), translucent and fully lit. */
     private record Tint(VertexConsumer out) implements VertexConsumer {
-        private static final float MIX = 0.45f, CR = 0.35f, CG = 0.88f, CB = 1f, ALPHA = 0.55f;
+        private static final float MIX = 0f, CR = 0f, CG = 0f, CB = 0f, ALPHA = 0.6f;
 
         private static float t(float v, float cyan) { return v * (1 - MIX) + cyan * MIX; }
 
