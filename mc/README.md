@@ -102,8 +102,6 @@ the build server running:
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
 /build refs a gothic cathedral                        # Claude, first shown three pictures found by web image search
 /build agent a pirate ship with three masts           # Claude, then it reviews renders of its build and revises it
-/build improve a stone well                            # an LLM first rewrites the prompt with more detail
-/build improve teacher a gothic cathedral              # order: [improve] [teacher|agent] description
 /build teacher a walled medieval town
 /build animate a dutch windmill with turning sails    # an animated build (the teacher); frames loop in the game
 /build animate a lighthouse with a sweeping beam
@@ -117,7 +115,7 @@ the build server running:
 
 - Size: every build is `xlarge` (up to 128 blocks on every axis), the only size the student is trained on, so
   the command takes no size. The program runs on a 128×128×128 grid and the request says so.
-- Reference pictures: `refs` (or `teacher refs`; also with `improve` and `batch`; only Claude is shown
+- Reference pictures: `refs` (or `teacher refs`; also with `batch`; only Claude is shown
   pictures, so `refs` alone means the teacher) has the server write three image
   searches from the request, fetch one picture for each (Tavily, `TAVILY_API_KEY` in `.env`) and show them to
   Claude before it writes the build; chat lists each search with a link to its picture. Without the word the
@@ -153,11 +151,10 @@ the build server running:
   The student is the base model reading that reference from its system prompt, so it fails much more often
   than the teacher: of four small builds on Dec 6 2026, two came out as real builds, one came back empty and one
   had no program that ran (invalid block names and states, a syntax error).
-- `improve` (first word) has the description rewritten into a more detailed request before the build: same
-  subject, with concrete form, Minecraft materials and features, scaled to the size limit. The rewrite is done
-  by `--improve-model` on OpenRouter (`OPENROUTER_API_KEY`), is shown in chat and is used for the build, with
-  any model. It adds a few seconds. Over HTTP it is `"improve": true`. The default student's requests are
-  rewritten even without the word, since it was trained on detailed requests.
+- The default student's requests are rewritten into more detailed ones before the build (it was trained on
+  detailed requests): same subject, with concrete form, Minecraft materials and features, scaled to the size
+  limit. The rewrite is done by `--improve-model` on OpenRouter (`OPENROUTER_API_KEY`) and shown in chat. The
+  other models get the request as typed; over HTTP, `"improve": true` asks for a rewrite with any model.
 - `/refine <change>` alters your last build instead of making a new one. The model is sent the original
   request, the program that produced the build and the change you asked for, and it writes only the code for
   the change. That code runs after the earlier program on the same grid (it can use its variables and
