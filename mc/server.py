@@ -3,10 +3,9 @@
 POST /build {"prompt": "a small stone watchtower", "size": "large|xlarge" (default xlarge),
              "model": "default|base|sft|teacher|agent", "improve": false, "animate": false}
      "model" is optional: "default" is the Ministral 3 8B student distilled from the teacher (--default-model,
-     on Modal; it gets a one-line system message, and its requests are always rewritten into detailed ones
-     first, as if "improve" were true, since it was trained on detailed requests); "base" is the base
+     on Modal, SFT then GRPO; it gets a one-line system message); "base" is the base
      Qwen3.5-4B, no post-training; "sft" is the Qwen3.5-4B student distilled from the same teacher programs
-     (--sft-model; thinking on, no system prompt, requests rewritten too); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
+     (--sft-model; thinking on, no system prompt); "teacher" is Claude (Opus 5.5 unless --teacher-model says otherwise) through the
      Anthropic API. Both get the same system prompt and write a program that calls MC-Bench's two functions,
      safeSetBlock and safeFill (dsl/spec.md). A call with an invalid block, block state or option is a
      warning, not an error: it is skipped and the rest of the program runs ("warnings" in the reply).
@@ -263,9 +262,9 @@ class ModalBackend:
         """model: a checkpoint on the Modal volume or a hub id ("" = the deployed default, the base model).
         think: sample with thinking on. system: True sends the build system prompt (the function reference),
         False none, a string that message. improve: every request is first rewritten into a detailed one.
-        The distilled students were trained on detailed requests and without the function reference: the Qwen
-        one takes think=True, system=False, improve=True; the Ministral one, whose plan is plain text before
-        the code, think=False, system=STUDENT_SYSTEM, improve=True."""
+        The distilled students were trained without the function reference: the Qwen one takes think=True,
+        system=False; the Ministral one, whose plan is plain text before the code, think=False,
+        system=STUDENT_SYSTEM. Requests are rewritten only when they ask for it ("improve": true)."""
         import modal
 
         cls = modal.Cls.from_name("textcraft-build", "Builder")
@@ -1289,10 +1288,10 @@ def main() -> None:
             ap.error("--backend mlx needs --mlx-model")
         backend = MLXBackend(args.mlx_model)
     else:
-        backend = ModalBackend(args.default_model, system=STUDENT_SYSTEM, improve=True, summon=True)
+        backend = ModalBackend(args.default_model, system=STUDENT_SYSTEM, summon=True)
     builder = Builder(backend, args.n, args.tries, args.temp, args.min_p, args.max_tokens, args.gpu_max_idle * 60,
                       models={"base": (lambda: backend) if args.backend == "mlx" else ModalBackend,
-                              "sft": lambda: ModalBackend(args.sft_model, think=True, system=False, improve=True),
+                              "sft": lambda: ModalBackend(args.sft_model, think=True, system=False),
                               "teacher": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort),
                               "agent": lambda: ClaudeBackend(args.teacher_model, args.teacher_effort,
                                                              system=AGENT_SYSTEM)},

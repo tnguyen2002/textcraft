@@ -208,30 +208,31 @@ public class TextcraftBuild implements ModInitializer {
             warm(c.getSource().getServer(), c.getSource().getPlayerOrThrow().getUuid(), true);
             return 1;
         }));
-        // /build [teacher|agent|base|sft] <description>
-        //   no model word: the server's default, the distilled Ministral student; base: the Qwen student before
-        //   training; sft: the distilled Qwen student (the distilled ones always have their requests rewritten
-        //   into detailed ones first, as their training prompts were)
+        // /build [improve] [teacher|agent|base|sft] <description>
+        //   no model word: the server's default, the Ministral student (SFT then GRPO); base: the Qwen student
+        //   before training; sft: the distilled Qwen student
+        //   improve: an LLM first rewrites the description into a more detailed one (off without the word)
         //   refs (or teacher refs): Claude, first shown three pictures found by web image search (off without the word)
         //   teacher: Claude; agent: Claude, which is then shown
         //   renders of its build and revises it
-        // /build batch <count> [model] <description>: `count` builds of the request at once, in a row
+        // /build batch <count> [improve] [model] <description>: `count` builds of the request at once, in a row
         for (boolean batch : new boolean[]{false, true}) {
             ArgumentBuilder<ServerCommandSource, ?> base = batch
                     ? CommandManager.argument("count", IntegerArgumentType.integer(2, MAX_BATCH)) : root;
-            {
-                ArgumentBuilder<ServerCommandSource, ?> top = base;
+            for (boolean improve : new boolean[]{true, false}) {
+                ArgumentBuilder<ServerCommandSource, ?> top = improve ? CommandManager.literal("improve") : base;
                 for (String model : new String[]{"teacher", "agent", "base", "sft", ""}) {
                     ArgumentBuilder<ServerCommandSource, ?> node = model.isEmpty() ? top : CommandManager.literal(model);
                     node.then(CommandManager.argument("description", StringArgumentType.greedyString())
-                            .executes(c -> request(c, SIZE, model, false, batch, false, false)));
+                            .executes(c -> request(c, SIZE, model, improve, batch, false, false)));
                     // /build refs <description> and /build teacher refs <description>: web reference pictures
                     // first. Only Claude is shown pictures, so refs alone also means the teacher.
                     if (model.equals("teacher") || model.isEmpty())
                         (model.isEmpty() ? top : node).then(CommandManager.literal("refs").then(CommandManager.argument("description", StringArgumentType.greedyString())
-                                .executes(c -> request(c, SIZE, "teacher", false, batch, false, true))));
+                                .executes(c -> request(c, SIZE, "teacher", improve, batch, false, true))));
                     if (!model.isEmpty()) top.then(node);
                 }
+                if (improve) base.then(top);
             }
             if (batch) root.then(CommandManager.literal("batch").then(base));
         }
@@ -391,7 +392,7 @@ public class TextcraftBuild implements ModInitializer {
         ServerPlayerEntity player = src.getPlayerOrThrow();
         String prompt = StringArgumentType.getString(c, "description").trim();
         if (!animate && prompt.toLowerCase(Locale.ROOT).startsWith("animate ")) {
-            // "/build batch 2 animate ...": the word came after another option, so it landed in the description
+            // "/build improve animate ...": the word came after another option, so it landed in the description
             animate = true;
             prompt = prompt.substring("animate ".length()).trim();
             if (model.isEmpty()) model = "teacher";

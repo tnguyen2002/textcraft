@@ -100,6 +100,7 @@ the build server running:
 /build a cozy medieval cottage with a thatched roof and a small garden
 /build a gothic cathedral with flying buttresses and a rose window
 /build teacher a stone well with a wooden roof        # written by Claude Opus 5.5 instead of the student
+/build improve a lighthouse on a cliff                # the request is first rewritten into a detailed one
 /build refs a gothic cathedral                        # Claude, first shown three pictures found by web image search
 /build agent a pirate ship with three masts           # Claude, then it reviews renders of its build and revises it
 /build teacher a walled medieval town
@@ -163,10 +164,11 @@ the build server running:
   The student is the base model reading that reference from its system prompt, so it fails much more often
   than the teacher: of four small builds on Dec 6 2026, two came out as real builds, one came back empty and one
   had no program that ran (invalid block names and states, a syntax error).
-- The default student's requests are rewritten into more detailed ones before the build (it was trained on
-  detailed requests): same subject, with concrete form, Minecraft materials and features, scaled to the size
-  limit. The rewrite is done by `--improve-model` on OpenRouter (`OPENROUTER_API_KEY`) and shown in chat. The
-  other models get the request as typed; over HTTP, `"improve": true` asks for a rewrite with any model.
+- `improve` (first, before any model word: `/build improve ...`, `/build batch 4 improve teacher ...`) has the
+  request rewritten into a more detailed one before the build: same subject, with concrete form, Minecraft
+  materials and features, scaled to the size limit. The rewrite is done by `--improve-model` on OpenRouter
+  (`OPENROUTER_API_KEY`), shown in chat, and made once for a whole batch. Without the word every model, the
+  default student included, gets the request as typed; over HTTP it is `"improve": true`.
 - `/refine <change>` alters your last build instead of making a new one. The model is sent the original
   request, the program that produced the build and the change you asked for, and it writes only the code for
   the change. That code runs after the earlier program on the same grid (it can use its variables and
